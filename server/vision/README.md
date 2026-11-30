@@ -11,6 +11,7 @@
 - `local`：默认模式，不需要 API Key、模型权重或网络服务，使用 Python 标准库解析 PNG、JPEG、GIF、BMP 和 PPM P3 的基础信息。
 - `zhipu`：云端视觉模式，通过 OpenAI-compatible chat completions 请求调用智谱 GLM 视觉模型。
 - PC 摄像头拍照：通过可选依赖 OpenCV 从 PC 摄像头采集一帧，再进入同一套视觉分析链路。
+- PC 实时视频初版：常驻读取 PC 摄像头，在电脑端做最新帧覆盖、灰度变化门控和首/峰/尾关键帧语义分析；不改变 ESP32 单图拍照链路。
 - HTTP 视觉服务：默认使用 `8005` 端口，提供 `/mcp/vision/explain`。`8003` 已由新的语音服务用于 OTA 和健康检查，因此视觉服务不能再占用它。
 
 两种模式输出相同的稳定 JSON 契约，后续可继续增加 Ollama 或其他 OpenAI-compatible 视觉模型适配器。
@@ -79,6 +80,32 @@ python -m deskbot_vision.cli --capture-camera .\build\camera.jpg --provider auto
 ```powershell
 python -m deskbot_vision.cli --capture-camera .\build\camera.jpg --camera-index 1 --pretty
 ```
+
+## PC 实时视频初版
+
+第一阶段的视频能力全部在电脑端完成。它不是把每一帧都送给模型，而是按以下固定方式运行：
+
+1. 摄像头请求 320×240、约 15 FPS；采集线程只保留最新一帧，容量为 1。
+2. 分析线程约 5 FPS 将画面缩小到 160×120 灰度图，计算相邻帧变化比例。
+3. 变化比例初始阈值为 1.5%，连续 2/3 个采样命中后开启事件；连续 2 秒低于 0.5% 或达到 6 秒上限后关闭事件。
+4. 每个事件最多保留首帧、变化峰值帧、结束帧 3 张 JPEG，逐张调用现有视觉提供方。
+5. 全局语义分析并发为 1，等待任务容量为 1，新事件覆盖过期等待任务；结果写入协议 0.1 的 `vision.event` JSONL 日志。
+
+安装 OpenCV 后运行：
+
+```powershell
+cd server\vision
+python -m pip install opencv-python
+python -m deskbot_vision.video_stream --provider auto --env-file .env --max-runtime 30
+```
+
+默认输出：
+
+- 关键帧临时目录：`build/video-frames`（每张语义请求完成后清理）；
+- 事件日志：`build/video-events.jsonl`；
+- 图片语义仍由 `VISION_PROVIDER` 决定。`local` 只做图片格式/尺寸检查，真正的画面描述请使用已配置的云端或兼容模型提供方。
+
+当前机器人已有的 `self.camera.take_photo` 单图问答不需要修改；PC 实时视频任务可以和语音服务并行运行。机器人连续视频上传尚未纳入本阶段，后续接入时应实现独立后台帧源，不能循环调用同步拍照工具。
 
 ## 智谱云端视觉
 
@@ -173,6 +200,8 @@ Invoke-RestMethod http://127.0.0.1:8005/mcp/vision/explain -Method Post -Content
 cd server\vision
 python -m unittest discover tests
 ```
+
+实时视频状态机也有不依赖摄像头的单元测试，覆盖变化比例、触发/关闭、最新帧覆盖和语义任务覆盖。没有摄像头或 OpenCV 时，静态图片和状态机测试仍可运行。
 
 ## 集成边界
 
