@@ -92,10 +92,12 @@ class ServerApplication:
             timeout_s=config.llm.timeout_s,
             max_retries=config.llm.max_retries,
         )
+        vision_url = config.vision.base_url or config.llm.base_url
+        shared_endpoint = vision_url.rstrip("/") == config.llm.base_url.rstrip("/")
         vision = OpenAICompatibleVisionProvider(
-            base_url=config.vision.base_url or config.llm.base_url,
+            base_url=vision_url,
             model=config.vision.model,
-            api_key=config.vision.api_key or config.llm.api_key,
+            api_key=config.vision.api_key or (config.llm.api_key if shared_endpoint else ""),
             timeout_s=config.vision.timeout_seconds,
         ) if dialogue_backend is None and config.mcp.enabled and config.vision.enabled else None
         if dialogue_backend is None and config.mcp.enabled:

@@ -80,7 +80,7 @@ VOICE_VISION_API_KEY=
 VOICE_VISION_TIMEOUT_SECONDS=60
 ```
 
-`VOICE_VISION_BASE_URL` 和 `VOICE_VISION_API_KEY` 留空时分别继承 `VOICE_LLM_BASE_URL` 和 `VOICE_LLM_API_KEY`，无需重复填写智谱密钥。更换视觉服务时可独立设置地址、密钥和模型。`VOICE_MCP_MAX_ROUNDS` 限制单轮对话的工具调用轮数；超时单位均为秒。修改后重启语音服务与测试页服务。只启用 MCP 而未启用视觉时，仍可控制摄像头、拍照，但不能解读图像。
+`VOICE_VISION_BASE_URL` 留空时继承文字服务地址。只有两者地址相同（忽略末尾斜线）才允许复用文字密钥。单独的视觉端点需要认证时，请配置 `VOICE_VISION_API_KEY`。`VOICE_MCP_MAX_ROUNDS` 限制单轮对话的工具调用轮数；超时单位均为秒。修改后重启语音服务与测试页服务。只启用 MCP 而未启用视觉时，仍可控制摄像头、拍照，但不能解读图像。
 
 实机工具还受 `mcp.allowed_device_tools` 白名单限制。新增固件工具前先把完整名称加入配置；未列入白名单的工具不会提供给模型。`VOICE_MCP_ENABLED=false` 时，即使设备在 hello 中声明 MCP，服务端也不会初始化或转发设备工具。
 

@@ -590,3 +590,15 @@ def test_vad_loaded_before_ready_with_independent_device_streams(configured_prov
     first._context.fill(1)
     assert not second._state.any() and not second._context.any()
     assert len(loads) == 1
+
+
+async def test_separate_vision_endpoint_never_inherits_text_key(configured_provider_fakes):
+    base = AppConfig()
+    config = replace(base, llm=replace(base.llm, api_key="text-only"),
+                     mcp=replace(base.mcp, enabled=True),
+                     vision=replace(base.vision, enabled=True, base_url="http://vision.invalid/v1"))
+    application = ServerApplication.from_config(config)
+    try:
+        assert not configured_provider_fakes["vision"].options["api_key"]
+    finally:
+        await application.stop()
