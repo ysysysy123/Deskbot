@@ -1,0 +1,22 @@
+[Unit]
+Description=Deskbot Voice
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=deskbot
+WorkingDirectory=/opt/Deskbot/server/voice
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/opt/voice-env/bin:/usr/local/bin:/usr/bin:/bin
+ExecStartPre=/opt/voice-env/bin/python run.py --config config.yaml --check --release
+ExecStart=/opt/voice-env/bin/python run.py --config config.yaml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

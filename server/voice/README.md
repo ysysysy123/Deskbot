@@ -1,5 +1,9 @@
 # 小智 ESP32 语音 Server
 
+**团队交付入口**　[独立部署、故障恢复、演示和验收](docs/operations.md) · [测试报告与未完成任务](docs/delivery.md) · [评审 PR](https://github.com/ysysysy123/Deskbot/pull/10)
+
+先用 `python run.py --check` 检查依赖，发布前加 `--release`，授权启动后用 `python run.py --probe` 检查就绪和认证握手。本机模型演练使用 `python scripts/smoke_runtime.py data/sample.wav`，自行准备合成短语音。
+
 这是一个从零实现的单进程 Python Server，兼容小智 WebSocket 二进制协议 v1：ESP32 上传无容器 Opus，服务端按 `VAD → SenseVoice ASR → SQLite 记忆 → OpenAI 兼容 LLM → Edge TTS → Opus` 处理。默认部署目标是可信局域网，设备以 `Device-Id` 隔离记忆。
 
 语音服务的后续演进参考 [xiaozhi-esp32-server](https://github.com/xinnan-tech/xiaozhi-esp32-server) 的消息处理、Provider 分层和 TTS 队列设计。当前默认通过 LLM 对话，也可注入 `DialogueBackend` 接入 Agent。实现边界、配置和接入示例见 [语音架构与 Agent 接口](docs/voice-agent-integration.md)。
@@ -20,7 +24,7 @@
 
 语音 WebSocket 支持设备 MCP 初始化、工具发现和调用；工具与当前实机会话绑定，默认只把配置白名单内的设备工具交给模型，照片通过初始化下发的 HTTP 地址上传分析。服务仍不包含协议 v2/v3、MQTT/UDP、固件包托管、通用 IoT 工具、声纹、多租户或 Web 管理台。Edge TTS 需要外网；也可以使用 `tts.provider: command` 接入本地命令。
 
-“往前移动一下”“往前再走一步”“往前走两步”等明确运动请求直接调用实机工具；“再走一步”沿用此前用户明确请求的方向。“步”按每步 500 ms 的短时移动处理，不代表测量过的距离；单次运动仍限制在 5 秒内。执行回复只表示设备工具确认收到指令，实际位移需要实机验证。
+“往前移动一下”“往前再走一步”“往前走两步”等明确运动请求直接调用实机工具；“再走一步”只沿用紧邻的上一条用户直行指令的方向。明确停下优先，复杂动作分开说。“步”按每步 500 ms 的短时移动处理，不代表测量过的距离；单次运动仍限制在 5 秒内。执行回复只表示设备工具确认收到指令，实际位移需要实机验证。
 
 ## 2. Windows Python 3.10、Opus DLL 与 FFmpeg
 
@@ -160,7 +164,7 @@ tts:
 会访问固件中配置的电脑音乐网关地址，由下面的轻量网关搜索
 网易云音乐并输出 Ogg/Opus 音频。电脑和设备必须连接同一个局域网。
 
-本机当前网关地址应为 `http://192.168.10.111:8010/music?q=...`；修改语音服务 `.env` 不会自动修改固件里已有的网关地址。
+本地音乐网关示例为 `http://<局域网主机>:8010/music?q=...`；修改语音服务 `.env` 不会自动修改固件里已有的网关地址。
 
 先确认 `ffmpeg` 命令可以在 PowerShell 中运行：
 
@@ -215,7 +219,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/xiaozhi/ota/
 http://<电脑局域网IP>:8003/xiaozhi/ota/
 ```
 
-首次局域网运行保持 `server.host`、`server.ota_host` 为 `0.0.0.0`。以管理员身份只为专用/域网络开放设备所需端口；不要开放 `8004`：
+示例默认仅绑定回环。设备联调先按交付手册配置认证，明确把 `server.host` 和 `server.ota_host` 设为受控实验网接口地址。按需限制设备来源，只开放设备所需端口，保留 `8004` 与 `8006` 为本机私用。
 
 ```powershell
 New-NetFirewallRule -DisplayName "Xiaozhi Voice WS" -Direction Inbound -Protocol TCP -LocalPort 8000 -Profile Private,Domain -Action Allow
@@ -279,7 +283,7 @@ class LocalTTSProvider:
 
 ## 11. 可信局域网配网与未来公网部署
 
-默认配置 `auth.mode: none` 只适用于可信局域网。上线公网分两个阶段，顺序不能颠倒。
+示例配置 `auth.mode: none` 仅供回环调试。上线公网分两个阶段，顺序不能颠倒。
 
 可信局域网配网阶段：
 

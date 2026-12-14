@@ -4,19 +4,19 @@
 
 ## 本机配置
 
-已生成本机 `config.yaml` 与 `.env`，两者均被 Git 忽略。后续把模型、密钥、地址和程序路径写进 `.env` 即可，系统环境变量优先；修改后重启对应进程。
+首次使用先按[交付手册](operations.md)准备本机 `config.yaml` 与 `.env`，两者均被 Git 忽略。下表是示例，设备地址和模型名称按实际部署填写。后续把模型、密钥、地址和程序路径写进 `.env` 即可，系统环境变量优先；修改后重启对应进程。
 
 | 用途 | 地址 |
 | --- | --- |
 | 电脑浏览器测试 | `http://127.0.0.1:8006/` |
-| ESP32 OTA | `http://192.168.10.111:8003/xiaozhi/ota/` |
-| ESP32 WebSocket | `ws://192.168.10.111:8000/xiaozhi/v1/` |
+| ESP32 OTA | `http://<局域网主机>:8003/xiaozhi/ota/` |
+| ESP32 WebSocket | `ws://<局域网主机>:8000/xiaozhi/v1/` |
 | 记忆管理 | `http://127.0.0.1:8004/` |
 | 摄像头 MCP | `http://127.0.0.1:8006/mcp` |
 | LLM | 智谱 `glm-4-flash`，`https://open.bigmodel.cn/api/paas/v4` |
 | 摄像头视觉模型 | 智谱 `glm-4v-flash`；与文字对话模型分别配置 |
 
-局域网地址取自 `enp59s0`；IP 变化后更新 `VOICE_SERVER_PUBLIC_WEBSOCKET_URL`。测试桥默认在本机回环地址连接语音服务，不经过公网。当前本地 VAD、ASR 路径指向上游模型目录，因此不要移动该目录；迁移时修改 `VOICE_VAD_MODEL_PATH`、`VOICE_ASR_MODEL_PATH`。
+使用设备能访问的局域网接口地址，IP 变化后更新 `VOICE_SERVER_PUBLIC_WEBSOCKET_URL`。测试桥默认在本机回环地址连接语音服务，不经过公网。VAD 与 ASR 模型需要单独准备，迁移时修改 `VOICE_VAD_MODEL_PATH`、`VOICE_ASR_MODEL_PATH`。
 
 ## 启动
 
