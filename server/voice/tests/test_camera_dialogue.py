@@ -541,3 +541,13 @@ async def test_firmware_status_and_volume_are_available():
     await anext(backend.stream(device_turn("你能做什么", device)))
     names = {tool["function"]["name"] for tool in completions.calls[0]["tools"]}
     assert names == {"device_self_get_device_status", "device_self_audio_speaker_set_volume"}
+
+
+@pytest.mark.parametrize("text,tool", [("停下", "stop"), ("前进一下", "drive"), ("左转", "turn")])
+async def test_motion_needs_explicit_acknowledgement(text, tool):
+    llm, _ = provider([])
+    device = FirmwareMcp(["self.motion." + tool], {})
+    backend = CameraMcpDialogueBackend(llm, mcp_url="http://unused")
+    answer = "".join([part async for part in backend.stream(device_turn(text, device))])
+    assert "未确认" in answer
+    assert len(device.calls) == 1

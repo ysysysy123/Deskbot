@@ -14,6 +14,7 @@ from typing import Any
 
 import aiohttp
 
+from voice_server.device_mcp import MOTION_COMMANDS, motion_acknowledged
 from voice_server.dialogue import TurnRequest
 from voice_server.providers.openai_compatible import OpenAICompatibleLLMProvider, ToolCall
 from voice_server.providers.openai_vision import OpenAICompatibleVisionProvider
@@ -400,6 +401,9 @@ class CameraMcpDialogueBackend:
         contents = result.get("content", [])
         structured = result.get("structuredContent") or {}
         summary = _tool_summary(result, device=call.name in device_tool_names, camera=call.name == "self.camera.take_photo")
+        if call.name in MOTION_COMMANDS and not motion_acknowledged(result):
+            summary["success"] = False
+            summary.setdefault("error", "设备未确认执行")
         if summary.get("success") is False:
             return self._text(summary)
         image = next((item for item in contents if item.get("type") == "image"), None)

@@ -12,6 +12,27 @@ from voice_server.compat import wait_for
 _LOGGER = logging.getLogger(__name__)
 
 
+MOTION_COMMANDS = {"self.motion.drive", "self.motion.turn", "self.motion.stop"}
+
+
+def motion_acknowledged(result: dict[str, Any]) -> bool:
+    """Accept the firmware boolean or explicit structured success only."""
+    if result.get("isError"):
+        return False
+    success = (result.get("structuredContent") or {}).get("success")
+    contents = result.get("content", [])
+    if len(contents) == 1 and contents[0].get("type") == "text":
+        try:
+            value = json.loads(contents[0]["text"])
+        except (ValueError, KeyError):
+            value = None
+        if isinstance(value, dict):
+            value = value.get("success")
+        if isinstance(value, bool):
+            return value and success is not False
+    return success is True
+
+
 class DeviceMcpBridge:
     """Initialize and call the MCP server on one connected physical device."""
 
@@ -117,6 +138,8 @@ class DeviceMcpBridge:
                     value = None
                 if value is False or (isinstance(value, dict) and value.get("success") is False):
                     result["isError"] = True
+            if name in MOTION_COMMANDS and not motion_acknowledged(result):
+                result["isError"] = True
             if structured.get("success") is False:
                 result["isError"] = True
             summary = "\n".join(
