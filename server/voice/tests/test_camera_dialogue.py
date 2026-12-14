@@ -579,3 +579,25 @@ async def test_negated_photo_does_not_reach_browser(aiohttp_client):
     backend = CameraMcpDialogueBackend(llm, mcp_url=url)
     _ = [part async for part in backend.stream(request("不要拍照"))]
     assert [call["method"] for call in rpc] == ["tools/list"]
+
+
+@pytest.mark.parametrize("text", ["先拍照，再前进一步", "先前进一步，再左转", "往后走然后看看桌上有什么"])
+async def test_compound_actions_ask_before_executing_any_step(text):
+    device = FirmwareMcp(["self.camera.take_photo", "self.motion.drive", "self.motion.turn"], {})
+    llm, completions = provider([])
+    backend = CameraMcpDialogueBackend(llm, mcp_url="http://unused")
+    answer = "".join([part async for part in backend.stream(device_turn(text, device))])
+    assert "分开" in answer
+    assert not device.calls and not completions.calls
+
+
+@pytest.mark.parametrize("same_round", [True, False])
+async def test_repeated_photo_calls_are_not_replayed(same_round):
+    device = FirmwareMcp(["self.camera.take_photo"], {"content": [{"type": "text", "text": "一只杯子"}]})
+    first = chunk(name="device_self_camera_take_photo", arguments="{}", call_id="one")
+    second = chunk(name="device_self_camera_take_photo", arguments="{}", call_id="two", index=int(same_round))
+    llm, _ = provider([[first, second]] if same_round else [[first], [second]])
+    backend = CameraMcpDialogueBackend(llm, mcp_url="http://unused")
+    answer = "".join([part async for part in backend.stream(device_turn("请用相机留个影", device))])
+    assert "重复" in answer or "分开" in answer
+    assert len(device.calls) == (0 if same_round else 1)

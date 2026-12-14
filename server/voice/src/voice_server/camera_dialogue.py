@@ -30,6 +30,12 @@ def _model_tool_name(name: str) -> str:
     # Function calling endpoints may only accept letters, digits, '_' and '-'.
     # Keep firmware names intact on the wire and separate browser/device tools.
     return "device_" + name.replace(".", "_")
+
+
+def _wire_name(name: str, device_names: set[str]) -> str:
+    return next((item for item in device_names if _model_tool_name(item) == name), name)
+
+
 _CAMERA_SWITCH_COMMANDS = (
     re.compile(r"(?:(?:请(?:帮我)?|帮我|麻烦(?:你)?|可以)\s*)?(打开|开启|关闭|关掉)\s*(?:摄像头|相机)(?:一下|吗)?[。.!！?？]?"),
     re.compile(r"(?:请)?(?:帮我)?把\s*(?:摄像头|相机)\s*(打开|开启|关闭|关掉)(?:一下)?[。.!！]?"),
@@ -203,9 +209,13 @@ class CameraMcpDialogueBackend:
         camera_requested = direct_camera in {"self_camera_start", "self_camera_take_photo"} or (
             not denied and bool(re.search(r"留个?影|自拍|照相|拍张照片", request.text))
         )
-        motion_requested = not denied and bool(re.search(
-            r"前进|后退|[往向][前后左右]|左转|右转|前走|移动|转向|(?:再|继续)走", request.text,
-        ))
+        motions = re.findall(
+            r"前进|后退|[往向][前后左右](?:移动|转|再走)?|左转|右转|前走|移动|转向|(?:再|继续)走", request.text,
+        )
+        motion_requested = not denied and bool(motions)
+        if motion_requested and (camera_requested or direct_camera or len(motions) > 1):
+            yield "请把多个设备动作分开说，每次执行一个。"
+            return
 
         def permitted(name: str) -> bool:
             if name in {"self_camera_take_photo", "self.camera.take_photo", "self_camera_start", "self.camera.start"}:
@@ -332,6 +342,7 @@ class CameraMcpDialogueBackend:
                         reason = result.get("error") or result.get("tool_message") or "工具未确认操作成功"
                         yield f"摄像头{action}失败：{reason}"
                 return
+            performed: set[str] = set()
             for round_index in range(self._max_tool_rounds + 1):
                 calls: list[ToolCall] = []
                 spoken: list[str] = []
@@ -354,20 +365,33 @@ class CameraMcpDialogueBackend:
                 if not allowed_tools:
                     yield "本轮设备操作已达到次数上限，请再试一次。"
                     return
+                # One call per model round also bounds total calls by max_tool_rounds.
+                if len(calls) > 1:
+                    yield "请把多个设备操作分开说，每次执行一个。"
+                    return
+                call = calls[0]
+                name = _wire_name(call.name, device_tool_names)
+                if name in MOTION_COMMANDS or name in {
+                    "self.camera.take_photo", "self_camera_take_photo", "self.camera.start", "self_camera_start",
+                }:
+                    effect = "motion" if name in {"self.motion.drive", "self.motion.turn"} else name
+                    if effect in performed:
+                        yield "本轮已执行过该操作，未重复执行。"
+                        return
+                    performed.add(effect)
                 messages.append({
                     "role": "assistant", "content": None,
                     "tool_calls": [{"id": call.id, "type": "function", "function": {
                         "name": call.name, "arguments": call.arguments,
-                    }} for call in calls],
+                    }}],
                 })
-                for call in calls:
-                    result = await self._execute(client, request, call, available_names, device_tool_names)
-                    summary = json.loads(result)
-                    if summary.get("success") is False:
-                        reason = summary.get("error") or summary.get("tool_message") or "设备未确认操作成功"
-                        yield f"设备操作失败：{reason}"
-                        return
-                    messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+                result = await self._execute(client, request, call, available_names, device_tool_names)
+                summary = json.loads(result)
+                if summary.get("success") is False:
+                    reason = summary.get("error") or summary.get("tool_message") or "设备未确认操作成功"
+                    yield f"设备操作失败：{reason}"
+                    return
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
 
     async def _execute(
         self, client: aiohttp.ClientSession, request: TurnRequest, call: ToolCall,
@@ -376,7 +400,7 @@ class CameraMcpDialogueBackend:
         started = time.monotonic()
         result = await self._execute_impl(client, request, call, available_names, device_tool_names)
         summary = json.loads(result)
-        name = next((name for name in device_tool_names if _model_tool_name(name) == call.name), call.name)
+        name = _wire_name(call.name, device_tool_names)
         outcome = {"name": name, "status": "error" if summary.get("success") is False else "success",
                    "duration_ms": round((time.monotonic() - started) * 1000, 1)}
         if summary.get("success") is False:
@@ -390,7 +414,7 @@ class CameraMcpDialogueBackend:
         self, client: aiohttp.ClientSession, request: TurnRequest, call: ToolCall,
         available_names: set[str], device_tool_names: set[str],
     ) -> str:
-        original_name = next((name for name in device_tool_names if _model_tool_name(name) == call.name), call.name)
+        original_name = _wire_name(call.name, device_tool_names)
         call = ToolCall(call.id, original_name, call.arguments)
         try:
             if call.name not in available_names:
