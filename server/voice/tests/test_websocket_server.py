@@ -496,3 +496,44 @@ async def test_wrong_path_closes_policy_and_factories_are_per_connection():
     finally:
         listener.close()
         await listener.wait_closed()
+
+
+async def test_cancelled_drive_stop_ack_does_not_block_websocket_reader():
+    from tests.fakes import FakeMemory
+    from voice_server.camera_dialogue import CameraMcpDialogueBackend
+    from voice_server.session import VoiceSession
+
+    server = _server()
+    server._session_factory = VoiceSession
+    server._memory = FakeMemory()
+    server._dialogue_backend = CameraMcpDialogueBackend(None, mcp_url="http://unused")
+    listener, url = await _listen(server)
+    async with listener, websockets.connect(url, additional_headers={"Device-Id": "mock"}) as client:
+        async def receive():
+            return json.loads(await asyncio.wait_for(client.recv(), 2))
+
+        await client.send(HELLO_MCP)
+        assert (await receive())["type"] == "hello"
+        await _reply_mcp(client, await receive(), {})
+        assert (await receive())["payload"]["method"] == "notifications/initialized"
+        await _reply_mcp(client, await receive(), {"tools": [
+            {"name": "self.motion.drive"}, {"name": "self.motion.stop"},
+        ]})
+        await client.send('{"type":"listen","state":"detect","text":"前进一下"}')
+        assert (await receive())["type"] == "stt"
+        assert (await receive())["payload"]["params"]["name"] == "self.motion.drive"
+        await client.send('{"type":"abort"}')
+        stop = await receive()
+        assert stop["payload"]["params"]["name"] == "self.motion.stop"
+
+        # Withhold the ack. The reader must service pings while it is pending.
+        await client.send('{"type":"ping"}')
+        assert (await receive())["type"] == "pong"
+        bridge = next(iter(server._session_mcp.values()))
+        assert stop["payload"]["id"] in bridge._pending
+        with pytest.raises(ValueError, match="停止"):
+            await bridge.call_tool("self.motion.drive", {"duration_ms": 500})
+        await _reply_mcp(client, stop, {"content": [{"type": "text", "text": "true"}]})
+        await asyncio.wait_for(bridge._stop_task, 2)
+        assert not bridge._motion_needs_stop
+        assert not bridge._pending
