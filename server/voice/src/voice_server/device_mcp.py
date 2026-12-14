@@ -118,11 +118,26 @@ class DeviceMcpBridge:
         is_motion = name in {"self.motion.drive", "self.motion.turn"}
         if is_motion and self._motion_needs_stop:
             raise ValueError("上次运动停止尚未确认，请先确认设备已停止")
+        if is_motion:
+            fields = {"angular", "duration_ms"}
+            if name == "self.motion.drive":
+                fields.add("linear")
+            if arguments.keys() - fields:
+                raise ValueError("运动参数包含未知字段")
+            duration = arguments.get("duration_ms")
+            if type(duration) is not int or not 1 <= duration <= 5000:
+                raise ValueError("运动时长必须为 1 到 5000 毫秒")
+            for key in ("linear", "angular"):
+                value = arguments.get(key, 0)
+                if type(value) is not int or not -100 <= value <= 100:
+                    raise ValueError(f"{key} 必须为 -100 到 100 的整数")
         call: dict[str, Any] = {"name": name, "status": "running", "started_at": time.time()}
         self._last_call = call
+        dispatched = False
         try:
             if not any(tool.get("name") == name for tool in self._tools):
                 raise ValueError("当前设备未提供此工具")
+            dispatched = True
             result = await self.request(
                 "tools/call", {"name": name, "arguments": arguments},
                 timeout_s=self._photo_timeout_s if name == "self.camera.take_photo" else None,
@@ -146,6 +161,9 @@ class DeviceMcpBridge:
             )[:300]
             call["summary"] = summary
             if name in MOTION_COMMANDS and motion_acknowledged(result) is None:
+                if is_motion:
+                    self._motion_needs_stop = True
+                    await self.stop_active_motion()
                 call.update(status="error", error="设备未确认执行")
                 self._error = call["error"]
             elif result.get("isError"):
@@ -162,6 +180,10 @@ class DeviceMcpBridge:
             )
             return result
         except Exception as error:
+            if is_motion and dispatched:
+                # An unanswered RPC may already have taken effect. Never replay it.
+                self._motion_needs_stop = True
+                await self.stop_active_motion()
             self._error = str(error) or "设备工具响应超时"
             call.update(status="error", error=self._error)
             raise
@@ -243,6 +265,7 @@ class DeviceMcpBridge:
         # abort runs on the only WebSocket reader. Wait for the write, not the ack.
         sent = asyncio.Event()
         self._stop_task = asyncio.create_task(self._confirm_stop(sent))
+        self._stop_task.add_done_callback(lambda _: sent.set())
         await sent.wait()
 
     async def _confirm_stop(self, sent: asyncio.Event) -> None:
@@ -255,7 +278,5 @@ class DeviceMcpBridge:
                 return
         except Exception:
             _LOGGER.debug("Stop request failed: session=%s", self._session_id, exc_info=True)
-        finally:
-            sent.set()  # Also release the reader if the write failed.
         self._error = "设备停止未确认"
         _LOGGER.warning("Unconfirmed motion stop: session=%s", self._session_id)

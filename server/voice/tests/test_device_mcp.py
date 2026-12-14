@@ -54,3 +54,44 @@ async def test_stop_timeout_blocks_new_motion_until_explicit_stop_succeeds():
         await bridge.call_tool("self.motion.drive", {})
     await bridge.call_tool("self.motion.stop", {})
     assert not bridge._motion_needs_stop
+
+
+class MotionDevice(DeviceMcpBridge):
+    def __init__(self, response):
+        super().__init__(None, "test", 1)
+        self._tools = [{"name": "self.motion.stop"}, {"name": "self.motion.drive"}]
+        self.response = response
+        self.calls = []
+
+    async def list_tools(self):
+        return {"tools": self._tools}
+
+    async def request(self, method, params=None, *, timeout_s=None, sent=None):
+        self.calls.append(params["name"])
+        if params["name"] == "self.motion.stop":
+            return {"content": [{"type": "text", "text": "false"}]}
+        if isinstance(self.response, Exception):
+            raise self.response
+        return self.response
+
+
+@pytest.mark.parametrize("response", [{}, TimeoutError(), None])
+async def test_uncertain_drive_requests_stop_and_blocks_followup(response):
+    bridge = MotionDevice(response)
+    args = {"linear": 10, "duration_ms": 500}
+    try:
+        await bridge.call_tool("self.motion.drive", args)
+    except (TimeoutError, ValueError):
+        assert response is None or isinstance(response, TimeoutError)
+    assert bridge.calls == ["self.motion.drive", "self.motion.stop"]
+    with pytest.raises(ValueError, match="停止"):
+        await bridge.call_tool("self.motion.drive", args)
+    await bridge.close()
+
+
+@pytest.mark.parametrize("bad", [{"linear": 101}, {"angular": True}, {"duration_ms": 0}, {"extra": 1}])
+async def test_invalid_drive_arguments_never_sent(bad):
+    bridge = MotionDevice({})
+    with pytest.raises(ValueError):
+        await bridge.call_tool("self.motion.drive", {"duration_ms": 200, **bad})
+    assert not bridge.calls
