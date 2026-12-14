@@ -15,7 +15,7 @@ class SileroVADProvider:
     ) -> None:
         self._speech_threshold = speech_threshold
         self._silence_threshold = silence_threshold
-        self._session = inference_session or self._create_session(model_path)
+        self._session = inference_session or self.create_session(model_path)
         self.reset()
 
     def reset(self) -> None:
@@ -26,7 +26,7 @@ class SileroVADProvider:
         self._is_speaking = False
 
     @staticmethod
-    def _create_session(model_path: str | Path) -> Any:
+    def create_session(model_path: str | Path) -> Any:
         import onnxruntime
 
         options = onnxruntime.SessionOptions()

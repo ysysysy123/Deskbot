@@ -70,6 +70,8 @@ class ServerApplication:
         # load_config must read VOICE_OPUS_DLL_DIR before the native codec imports.
         from voice_server.audio.opus import OpusCodec
 
+        # ONNX weights are shared. Each stream retains its own recurrent state.
+        vad_session = SileroVADProvider.create_session(config.vad.model_path)
         memory_store = SQLiteMemoryProvider(
             Path(config.memory.database_path),
             context_limit=config.memory.context_limit,
@@ -136,6 +138,7 @@ class ServerApplication:
             codec_factory=OpusCodec,
             vad_factory=lambda: SileroVADProvider(
                 config.vad.model_path,
+                inference_session=vad_session,
                 speech_threshold=config.vad.speech_threshold,
                 silence_threshold=config.vad.silence_threshold,
             ),
@@ -146,6 +149,7 @@ class ServerApplication:
             "status": "starting",
             "providers": {
                 "asr": "loaded",
+                "vad": "loaded",
                 "llm": "configured",
                 "tts": config.tts.provider,
             },

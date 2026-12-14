@@ -415,6 +415,7 @@ async def test_run_application_stops_when_cancelled_during_start():
 
 def test_from_config_constructs_dependencies_without_loading_real_models(monkeypatch):
     constructed = []
+    monkeypatch.setattr(app_module.SileroVADProvider, "create_session", staticmethod(lambda path: object()))
 
     class Store:
         def __init__(self, path, *, context_limit, max_messages_per_device, context_max_chars, facts_max_chars, facts_limit):
@@ -451,6 +452,7 @@ def test_from_config_constructs_dependencies_without_loading_real_models(monkeyp
 
 @pytest.fixture
 def configured_provider_fakes(monkeypatch):
+    monkeypatch.setattr(app_module.SileroVADProvider, "create_session", staticmethod(lambda path: object()))
     created = {}
 
     def constructor(name):
@@ -569,3 +571,22 @@ asyncio.run(run_application(Service()))
         if child.returncode is None:
             child.kill()
             await child.wait()
+
+
+def test_vad_loaded_before_ready_with_independent_device_streams(configured_provider_fakes, monkeypatch):
+    loads = []
+
+    def load(path):
+        loads.append(path)
+        return object()
+
+    monkeypatch.setattr(app_module.SileroVADProvider, "create_session", staticmethod(load))
+    application = ServerApplication.from_config(AppConfig())
+    assert loads == [AppConfig().vad.model_path]
+    new_vad = application._websocket_server._vad_factory
+    first, second = new_vad(), new_vad()
+    assert first._session is second._session
+    first._state.fill(1)
+    first._context.fill(1)
+    assert not second._state.any() and not second._context.any()
+    assert len(loads) == 1
