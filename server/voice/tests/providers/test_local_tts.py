@@ -71,3 +71,18 @@ async def test_local_command_tts_rejects_empty_output():
 def test_local_command_tts_validates_command():
     with pytest.raises(ValueError):
         LocalCommandTTSProvider(" ")
+
+
+async def test_short_pipe_reads_only_pad_at_end_of_utterance():
+    from voice_server.audio.opus import OpusCodec
+
+    process = _Process((bytes(1441), bytes(1439), bytes(100), bytes(110)))
+
+    async def factory(*args, **kwargs):
+        return process
+
+    provider = LocalCommandTTSProvider("local-tts", subprocess_factory=factory)
+    chunks = [chunk async for chunk in provider.synthesize("你好")]
+    assert [len(chunk) for chunk in chunks] == [2880, 210]
+    codec = OpusCodec()
+    assert sum(len(codec.encode_output(chunk)) for chunk in chunks) == 2

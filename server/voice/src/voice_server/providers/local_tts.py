@@ -60,13 +60,16 @@ class LocalCommandTTSProvider:
                 if not chunk:
                     break
                 pending += chunk
-                complete_size = len(pending) - (len(pending) % 2)
-                if complete_size:
+                # A short pipe read is not a frame boundary. Opus pads each input.
+                while len(pending) >= self._chunk_size:
                     received = True
-                    yield pending[:complete_size]
-                    pending = pending[complete_size:]
-            if pending:
+                    yield pending[:self._chunk_size]
+                    pending = pending[self._chunk_size:]
+            if len(pending) % 2:
                 raise LocalTTSError("local TTS returned an odd number of PCM bytes")
+            if pending:
+                received = True
+                yield pending
             stderr = await process.stderr.read()
             return_code = await process.wait()
             if return_code:
