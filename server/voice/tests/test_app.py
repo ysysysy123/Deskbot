@@ -1,4 +1,6 @@
 import asyncio
+import os
+import sys
 from dataclasses import replace
 
 import pytest
@@ -535,3 +537,35 @@ async def test_camera_config_allows_capture_without_visual_model(configured_prov
     assert backend._vision is None
     assert "vision" not in configured_provider_fakes
     await application.stop()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX service termination")
+async def test_sigterm_runs_application_cleanup_in_child_process():
+    code = """
+import asyncio
+from voice_server.__main__ import run_application
+
+class Service:
+    async def start(self):
+        print('started', flush=True)
+
+    async def stop(self):
+        print('stopped', flush=True)
+
+asyncio.run(run_application(Service()))
+"""
+    from pathlib import Path
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", code, stdout=asyncio.subprocess.PIPE,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
+    try:
+        assert await asyncio.wait_for(child.stdout.readline(), 5) == b"started\n"
+        child.terminate()
+        output, _ = await asyncio.wait_for(child.communicate(), 5)
+        assert output == b"stopped\n"
+        assert child.returncode == 0
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()

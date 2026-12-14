@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
+import signal
 from pathlib import Path
 from typing import Sequence
 
@@ -11,11 +13,19 @@ from voice_server.config import ConfigError, load_config
 
 
 async def run_application(application: ServerApplication) -> None:
+    stopping = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    if os.name == "posix":
+        loop.add_signal_handler(signal.SIGTERM, stopping.set)
     try:
         await application.start()
-        await asyncio.Future()
+        await stopping.wait()
     finally:
-        await application.stop()
+        try:
+            await application.stop()
+        finally:
+            if os.name == "posix":
+                loop.remove_signal_handler(signal.SIGTERM)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
