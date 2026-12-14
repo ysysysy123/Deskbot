@@ -53,6 +53,25 @@ async def probe_voice(config: AppConfig) -> dict[str, object]:
     return {"ok": False, "detail": "语音握手未通过，请检查设备认证、连接上限和音频配置"}
 
 
+async def probe_ota(ota_url: str) -> dict[str, object]:
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=2)) as client:
+            async with client.get(ota_url + "/health") as response:
+                ok = response.status == 200 and (await response.json()).get("status") == "ok"
+            async with client.get(ota_url + "/readyz") as response:
+                ready = response.status == 200 and (await response.json()).get("status") == "ready"
+                ok = ok and ready
+                detail = "OTA 已就绪" if ok else "OTA 进程存在但尚未就绪"
+                return {"ok": ok, "detail": detail}
+    except Exception:
+        return {"ok": False, "detail": "OTA 服务未启动或不可达"}
+
+async def probe_service(config: AppConfig) -> dict[str, bool]:
+    ota_url = f"http://{_local_host(config.server.ota_host)}:{config.server.ota_port}"
+    voice, ota = await asyncio.gather(probe_voice(config), probe_ota(ota_url))
+    return {"voice": bool(voice["ok"]), "ota": bool(ota["ok"])}
+
+
 class BrowserCodec:
     def __init__(self) -> None:
         # Apply the existing Windows DLL setup, after load_config has read .env.
@@ -137,19 +156,6 @@ def create_local_test_app(
         })
 
     async def health(request: web.Request) -> web.Response:
-        async def probe_ota():
-            try:
-                async with ClientSession(timeout=ClientTimeout(total=2)) as client:
-                    async with client.get(ota_url + "/health") as response:
-                        ok = response.status == 200 and (await response.json()).get("status") == "ok"
-                    async with client.get(ota_url + "/readyz") as response:
-                        ready = response.status == 200 and (await response.json()).get("status") == "ready"
-                        ok = ok and ready
-                        detail = "OTA 已就绪" if ok else "OTA 进程存在但尚未就绪"
-                        return {"ok": ok, "detail": detail}
-            except Exception:
-                return {"ok": False, "detail": "OTA 服务未启动或不可达"}
-
         async def probe_llm():
             headers = {"Authorization": f"Bearer {config.llm.api_key}"} if config.llm.api_key else {}
             try:
@@ -166,7 +172,7 @@ def create_local_test_app(
             except Exception:
                 return {"ok": False, "detail": "LLM 模型列表不可达；可运行 LLM 测速验证"}
 
-        voice, ota, llm = await asyncio.gather(probe_voice(config), probe_ota(), probe_llm())
+        voice, ota, llm = await asyncio.gather(probe_voice(config), probe_ota(ota_url), probe_llm())
         return web.json_response({"voice": voice, "ota": ota, "llm": llm})
 
     async def devices(request: web.Request) -> web.Response:

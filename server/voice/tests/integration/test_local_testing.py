@@ -436,3 +436,18 @@ async def test_health_requires_accepted_hello_not_just_http_upgrade(aiohttp_clie
         health = await (await client.get("/api/health")).json()
         assert health["voice"]["ok"] is False
         assert health["ota"]["ok"] is True
+
+
+async def test_probe_checks_ready_and_authenticated_voice_without_dialogue(aiohttp_client, unused_tcp_port):
+    from voice_server.local_testing import probe_service
+
+    async with voice_peer(unused_tcp_port) as (config, asr, llm, _):
+        state = {"status": "starting"}
+        ota = await aiohttp_client(create_ota_app(config, readiness=lambda: state))
+        config = replace(config, server=replace(config.server, ota_host="127.0.0.1", ota_port=ota.server.port))
+        assert await probe_service(config) == {"voice": True, "ota": False}
+        state["status"] = "ready"
+        assert await probe_service(config) == {"voice": True, "ota": True}
+        wrong = replace(config, auth=replace(config.auth, token="wrong"))
+        assert await probe_service(wrong) == {"voice": False, "ota": True}
+        assert not asr.inputs and not llm.messages

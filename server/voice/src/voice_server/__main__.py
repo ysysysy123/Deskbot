@@ -28,10 +28,18 @@ async def run_application(application: ServerApplication) -> None:
                 loop.remove_signal_handler(signal.SIGTERM)
 
 
+def _report(checks: dict[str, bool]) -> int:
+    for name, ok in checks.items():
+        print("PASS" if ok else "FAIL", name)
+    return 0 if all(checks.values()) else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaozhi voice server")
     parser.add_argument("--config", type=Path, default=Path("config.yaml"))
-    parser.add_argument("--check", action="store_true", help="offline preflight, then exit")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--probe", action="store_true", help="probe running local HTTP and WS listeners, then exit")
+    mode.add_argument("--check", action="store_true", help="offline preflight, then exit")
     parser.add_argument("--release", action="store_true", help="also require release access policy")
     arguments = parser.parse_args(argv)
     if arguments.release and not arguments.check:
@@ -43,10 +51,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if arguments.check:
             from voice_server.preflight import check_deployment
 
-            checks = check_deployment(config, release=arguments.release)
-            for name, ok in checks.items():
-                print("PASS" if ok else "FAIL", name)
-            return 0 if all(checks.values()) else 1
+            return _report(check_deployment(config, release=arguments.release))
+        if arguments.probe:
+            from voice_server.local_testing import probe_service
+
+            return _report(asyncio.run(probe_service(config)))
         application = ServerApplication.from_config(config)
     except ConfigError:
         logging.getLogger(__name__).error("invalid voice server configuration")
