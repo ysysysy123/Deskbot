@@ -31,11 +31,22 @@ async def run_application(application: ServerApplication) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Xiaozhi voice server")
     parser.add_argument("--config", type=Path, default=Path("config.yaml"))
+    parser.add_argument("--check", action="store_true", help="offline preflight, then exit")
+    parser.add_argument("--release", action="store_true", help="also require release access policy")
     arguments = parser.parse_args(argv)
+    if arguments.release and not arguments.check:
+        parser.error("--release requires --check")
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     try:
         config = load_config(arguments.config)
+        if arguments.check:
+            from voice_server.preflight import check_deployment
+
+            checks = check_deployment(config, release=arguments.release)
+            for name, ok in checks.items():
+                print("PASS" if ok else "FAIL", name)
+            return 0 if all(checks.values()) else 1
         application = ServerApplication.from_config(config)
     except ConfigError:
         logging.getLogger(__name__).error("invalid voice server configuration")
