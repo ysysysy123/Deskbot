@@ -262,7 +262,7 @@ class _AiohttpListener:
 
 
 async def _start_aiohttp(app: web.Application, host: str, port: int) -> _AiohttpListener:
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
         site = web.TCPSite(runner, host, port)

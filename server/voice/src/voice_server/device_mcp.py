@@ -101,7 +101,7 @@ class DeviceMcpBridge:
         except Exception as error:
             self._status = "error"
             self._error = str(error) or "设备 MCP 初始化超时，请重新连接设备"
-            _LOGGER.warning("Device MCP initialization failed: session=%s error=%s", self._session_id, self._error)
+            _LOGGER.warning("Device MCP initialization failed: session=%s error=%s", self._session_id, type(error).__name__)
 
     async def list_tools(self) -> dict[str, Any]:
         self.start()

@@ -2,9 +2,10 @@
 # Priority: exported environment > .env > this YAML > defaults.
 # Override any option with VOICE_<SECTION>_<FIELD>.
 server:
-  host: 0.0.0.0
+  # 本机验证默认回环。实机联调时按交付手册显式配置局域网绑定与设备认证。
+  host: 127.0.0.1
   ws_port: 8000
-  ota_host: 0.0.0.0
+  ota_host: 127.0.0.1
   ota_port: 8003
   public_websocket_url: ""
   hello_timeout_s: 10

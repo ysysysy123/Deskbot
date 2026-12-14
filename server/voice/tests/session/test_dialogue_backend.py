@@ -96,7 +96,8 @@ async def test_failed_asr_logs_stage_and_recovers_for_next_turn(caplog):
     await session.handle_audio(b"input")
     await session.handle_message(parse_client_message('{"type":"listen","state":"stop"}'))
     await session.wait_until_idle()
-    assert "stage=asr" in caplog.text and "model unavailable" in caplog.text
+    assert "stage=asr" in caplog.text and "RuntimeError" in caplog.text
+    assert "model unavailable" not in caplog.text
     assert session.state is SessionState.IDLE
 
 

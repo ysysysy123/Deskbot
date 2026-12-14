@@ -426,7 +426,7 @@ class CameraMcpDialogueBackend:
             outcome["error"] = summary.get("error") or "设备工具执行失败"
         if request.diagnostics is not None:
             request.diagnostics.setdefault("tool_calls", []).append(outcome)
-        _LOGGER.info("Tool outcome: session=%s turn=%s result=%s", request.session_id, request.turn_id, outcome)
+        _LOGGER.info("Tool outcome: session=%s turn=%s status=%s", request.session_id, request.turn_id, outcome["status"])
         return result
 
     async def _execute_impl(

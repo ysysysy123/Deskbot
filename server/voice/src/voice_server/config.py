@@ -402,6 +402,8 @@ def _validate(config: AppConfig) -> None:
     if config.vision.enabled and not config.vision.model:
         raise ConfigError("vision.model is required when vision is enabled")
 
+    if not _is_loopback(config.local_test.host):
+        raise ConfigError("local_test.host must be loopback because the tester proxies admin requests")
     if not _is_loopback(config.admin_api.host) and not config.admin_api.token.strip():
         raise ConfigError("memory admin token is required for a non-loopback admin host")
 

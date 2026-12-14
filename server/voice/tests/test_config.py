@@ -189,3 +189,10 @@ def test_non_finite_float_configuration_is_rejected(
 
     with pytest.raises(ConfigError, match=f"{field} must be finite"):
         load_config(path, {})
+
+
+def test_browser_admin_proxy_must_stay_local(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("local_test:\n  host: 0.0.0.0\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="local_test.host"):
+        load_config(path, {})

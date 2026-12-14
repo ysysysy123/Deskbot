@@ -199,7 +199,7 @@ class SQLiteMemoryProvider:
                 ).fetchone()[0]
                 limit = min(max(recent_limit, pending), self._context_limit)
                 if pending > self._context_limit:
-                    _LOGGER.warning("Unsummarized context truncated: device=%s messages=%s limit=%s", device_id, pending, self._context_limit)
+                    _LOGGER.warning("Unsummarized context truncated: messages=%s limit=%s", pending, self._context_limit)
             rows = connection.execute(
                 """
                 SELECT id, device_id, session_id, role, content, created_at
