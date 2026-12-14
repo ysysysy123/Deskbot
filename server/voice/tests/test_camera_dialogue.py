@@ -280,12 +280,19 @@ async def test_tool_available_plain_answer_waits_until_no_call_is_confirmed(aioh
     gate = asyncio.Event()
     llm, completions = provider([[chunk("你好"), gate, chunk("。")]])
     backend = CameraMcpDialogueBackend(llm, mcp_url=url)
-    stream = backend.stream(request("你好"))
+    metrics = {}
+    turn = TurnRequest("device", "browser-session", "turn", "你好", request("你好").messages, diagnostics=metrics)
+    stream = backend.stream(turn)
     waiting = asyncio.create_task(anext(stream))
     await completions.waiting.wait()
     assert not waiting.done()
+    assert metrics["available_tools"] == 1
+    assert metrics["tool_discovery_ms"] >= 0
+    assert metrics["model_first_delta_ms"] >= 0
+    assert "speech_hold_ms" not in metrics
     gate.set()
     assert await waiting == "你好"
+    assert metrics["speech_hold_ms"] >= 0
     assert [part async for part in stream] == ["。"]
     assert len(rpc_calls) == 1
 

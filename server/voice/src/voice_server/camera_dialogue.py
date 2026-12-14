@@ -225,6 +225,9 @@ class CameraMcpDialogueBackend:
             if name in {"self.motion.drive", "self.motion.turn"}:
                 return motion_requested
             return True
+
+        metrics = request.diagnostics
+        discovery_start = time.monotonic()
         async with aiohttp.ClientSession(timeout=self._timeout) as client:
             browser_tools: list[dict[str, Any]] = []
             if request.device_mcp is None:
@@ -254,6 +257,9 @@ class CameraMcpDialogueBackend:
                     _LOGGER.warning("Device tools unavailable: session=%s error=%s", request.session_id, type(error).__name__)
                     device_tools = []
             tools = browser_tools + device_tools
+            if metrics is not None:
+                metrics["tool_discovery_ms"] = round((time.monotonic() - discovery_start) * 1000, 1)
+                metrics["available_tools"] = len(tools)
             if browser_tools and device_tools:
                 instructions = _TOOL_INSTRUCTIONS + " " + _DEVICE_TOOL_INSTRUCTIONS
             elif browser_tools:
@@ -347,17 +353,26 @@ class CameraMcpDialogueBackend:
                 calls: list[ToolCall] = []
                 spoken: list[str] = []
                 allowed_tools = tools if round_index < self._max_tool_rounds else []
+                model_start = time.monotonic()
+                first_delta = None
                 async with aclosing(self._llm.stream_with_tools(messages, allowed_tools)) as stream:
                     async for item in stream:
                         if isinstance(item, ToolCall):
                             calls.append(item)
                         else:
+                            if first_delta is None:
+                                first_delta = time.monotonic()
+                                if metrics is not None:
+                                    metrics.setdefault("model_first_delta_ms", round((first_delta - model_start) * 1000, 1))
                             spoken.append(item)
                             # Complete tool calls arrive after text deltas. Hold
                             # this round's text until we know whether it acts.
                             if not allowed_tools:
                                 yield item
                 if not calls:
+                    if metrics is not None and first_delta is not None:
+                        # Only measure the text actually released for speech, not discarded tool proposals.
+                        metrics["speech_hold_ms"] = round((time.monotonic() - first_delta) * 1000, 1) if allowed_tools else 0.0
                     if allowed_tools:
                         for item in spoken:
                             yield item

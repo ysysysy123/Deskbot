@@ -48,6 +48,7 @@ def stream(request: TurnRequest) -> AsyncIterator[str]: ...
 - `messages`：系统角色、记忆摘要、近期上下文和当前用户消息；当前消息只追加一次。
 - `device_mcp`：当前连接的设备工具通道，可为空。
 - `diagnostics`：本轮共享的诊断字典，后端可写入工具耗时与结果状态。
+- MCP 后端记录 `tool_discovery_ms`（查询或读取缓存并筛选工具）、`available_tools`（本轮可用数）、`model_first_delta_ms`（第一个产生文字的模型请求从开始到首文字）、`speech_hold_ms`（最终可播报轮首文字到解除暂存，未暂存为 0）。直接动作未经过模型时省略模型指标。多轮工具调用可能丢弃早期候选文字，各段不能简单相加。`first_text_ms` 仍从 pipeline 开始算至语音层收到首段文字。
 
 后端逐块产出可朗读文本。工具参数、工具结果消息和框架内部事件由后端自己处理，最终选择需要说给用户的内容输出。当前契约不承诺通用工具调用协议。
 
