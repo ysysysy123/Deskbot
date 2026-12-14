@@ -205,7 +205,7 @@ function renderDeviceTools(session, item) {
 
 function renderDeviceTurn(turn, item) {
   if (!turn) return;
-  const labels = {running: "进行中", success: "完成", error: "失败", cancelled: "已打断"};
+  const labels = {running: "进行中", success: "完成", error: "失败", cancelled: "已打断", no_input: "未识别到有效语音"};
   const box = deviceText("div", "device-turn", "");
   box.append(deviceText("div", "small", `最近一轮 · ${labels[turn.status] || turn.status || "未知"}`));
   const metrics = document.createElement("div");

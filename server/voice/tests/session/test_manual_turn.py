@@ -187,3 +187,16 @@ async def test_memory_prompt_removes_only_the_recalled_current_user_row():
         {"role": "user", "content": current},
         {"role": "user", "content": current},
     ]]
+
+
+@pytest.mark.parametrize("text", ["", "。！？"])
+async def test_unintelligible_audio_is_not_a_successful_turn(text):
+    transport = FakeTransport()
+    session = make_session(asr=FakeASR(text), transport=transport, codec=FakeCodec(decoded=b"pcm"))
+    await session.handle_message(ListenMessage("start", "manual", None))
+    await session.handle_audio(b"input-opus")
+    await session.handle_message(ListenMessage("stop", "manual", None))
+    await session.wait_until_idle()
+    assert session.last_turn["status"] == "no_input"
+    assert not transport.events
+    await session.close()

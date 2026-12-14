@@ -271,6 +271,7 @@ class VoiceSession:
             metrics["input_text"] = text
             # Local ASR may return only punctuation for background noise.
             if not text or (transcript is None and not any(char.isalnum() for char in text)):
+                metrics["status"] = "no_input"
                 return
             if not await self._send_json(generation, make_stt(self.session_id, text)):
                 return
