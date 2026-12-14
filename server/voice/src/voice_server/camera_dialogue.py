@@ -62,7 +62,7 @@ _DEVICE_TOOL_INSTRUCTIONS = (
 
 
 def _discussion_or_denial(text: str) -> bool:
-    return bool(re.search(r"不要|不用|不需要|无需|不许|禁止|(?<!特)别(?:再|给|帮|去|用|打|开|拍|看|动|走|向|往|前|后|左|右|转|关|停)|不想", text)
+    return bool(re.search(r"不要|不用|不需要|无需|不许|禁止|不拍|不准|没让|没有让|为什么|怎么拍|(?<!特)别(?:再|给|帮|去|用|打|开|拍|看|动|走|向|往|前|后|左|右|转|关|停)|不想", text)
                 or re.match(r"^(?:请问)?(?:如何|怎样|怎么)", text.strip()))
 
 
@@ -77,7 +77,10 @@ def _direct_camera_tool(text: str) -> str | None:
         command = pattern.fullmatch(text)
         if command is not None:
             return "self_camera_start" if command[1] in {"打开", "开启"} else "self_camera_stop"
-    photo_request = re.search(r"拍(?:一张|张|个)?照|拍摄", text)
+    photo_request = re.match(
+        r"^(?:(?:小智|小志|请|帮我|麻烦你|给我|你|现在|可以|能不能|先|用相机|用摄像头|打开摄像头|然后)[，,、\s]*)*"
+        r"(?:拍(?:一张|张|个)?照|拍摄)", text,
+    )
     observation = re.search(r"看看|看一下|看一眼|看到|看见|观察|识别|描述", text)
     visible_subject = re.search(r"摄像头|相机|画面|镜头|手[里中]|桌上|面前|眼前|前面", text)
     current_view_question = re.fullmatch(
@@ -129,12 +132,11 @@ def _tool_summary(result: dict[str, Any], *, device: bool, camera: bool) -> dict
     return summary
 
 
-def _direct_stop_tool(text: str, available_names: set[str]) -> str | None:
-    if "self.motion.stop" not in available_names:
-        return None
-    if re.fullmatch(r"(?:请)?(?:马上|立即|赶紧)?(?:停下|停止|停住|刹车)(?:一下)?[。.!！?？]?", text.strip()):
-        return "self.motion.stop"
-    return None
+def _stop_requested(text: str) -> bool:
+    return bool(re.match(
+        r"^(?:请)?(?:先|马上|立即|赶紧)?(?:停下|停止|停住|刹车|停)(?:一下)?"
+        r"(?:[。.!！?？]?$|[，,、]|然后|再)", text.strip(),
+    ))
 
 
 def _direct_motion_request(text: str) -> tuple[str, dict[str, int], str] | None:
@@ -204,26 +206,43 @@ class CameraMcpDialogueBackend:
 
     async def stream(self, request: TurnRequest) -> AsyncIterator[str]:
         messages: list[dict[str, Any]] = [dict(message) for message in request.messages]
+        stop_requested = _stop_requested(request.text)
         direct_camera = _direct_camera_tool(request.text)
         denied = _discussion_or_denial(request.text)
         camera_requested = direct_camera in {"self_camera_start", "self_camera_take_photo"} or (
-            not denied and bool(re.search(r"留个?影|自拍|照相|拍张照片", request.text))
+            not denied and bool(re.match(r"^(?:请)?(?:帮我|给我)?(?:用相机|用摄像头)?(?:留个?影|自拍|照相)", request.text))
         )
         motions = re.findall(
             r"前进|后退|[往向][前后左右](?:移动|转|再走)?|左转|右转|前走|移动|转向|(?:再|继续)走", request.text,
         )
         motion_requested = not denied and bool(motions)
-        if motion_requested and (camera_requested or direct_camera or len(motions) > 1):
+        camera_mentioned = camera_requested or direct_camera or re.search(r"拍照|拍摄|拍张|相机|摄像头|自拍", request.text)
+        if not stop_requested and motion_requested and (camera_mentioned or len(motions) > 1):
             yield "请把多个设备动作分开说，每次执行一个。"
             return
+
+        direct_motion = _direct_motion_request(request.text) if request.device_mcp is not None else None
+        if request.device_mcp is not None and re.fullmatch(
+            r"(?:请)?(?:再|继续)走(?:一步|一小步|一下)[。.!！]?", request.text.strip(),
+        ):
+            # Only the immediately preceding user command supplies direction.
+            previous = next((m["content"] for m in reversed(request.messages[:-1]) if m["role"] == "user"), "")
+            prior_motion = _direct_motion_request(previous)
+            if not prior_motion or prior_motion[0] != "self.motion.drive":
+                yield "请重新说明移动方向。"
+                return
+            name, arguments, label = prior_motion
+            direct_motion = (name, {**arguments, "duration_ms": 500}, label)
 
         def permitted(name: str) -> bool:
             if name in {"self_camera_take_photo", "self.camera.take_photo", "self_camera_start", "self.camera.start"}:
                 return camera_requested
-            if name in {"self.camera.stop", "self_camera_stop", "self.motion.stop"}:
+            if name == "self.motion.stop":
+                return stop_requested
+            if name in {"self.camera.stop", "self_camera_stop"}:
                 return not denied
             if name in {"self.motion.drive", "self.motion.turn"}:
-                return motion_requested
+                return direct_motion is not None and name == direct_motion[0]
             return True
 
         metrics = request.diagnostics
@@ -279,8 +298,11 @@ class CameraMcpDialogueBackend:
             system_parts.append(instructions)
             messages.insert(0, {"role": "system", "content": "\n\n".join(system_parts)})
             available_names = {tool["function"]["name"] for tool in browser_tools} | device_tool_names
-            direct_stop = _direct_stop_tool(request.text, available_names)
-            if direct_stop is not None:
+            if stop_requested:
+                direct_stop = "self.motion.stop"
+                if direct_stop not in available_names:
+                    yield "设备停止工具不可用，请检查设备状态。"
+                    return
                 result = json.loads(await self._execute(
                     client, request, ToolCall(uuid.uuid4().hex, direct_stop, "{}"),
                     available_names, device_tool_names,
@@ -293,21 +315,6 @@ class CameraMcpDialogueBackend:
                     reason = result.get("error") or result.get("tool_message") or "设备没有确认停止"
                     yield f"设备停止失败：{reason}"
                 return
-            direct_motion = _direct_motion_request(request.text) if request.device_mcp is not None else None
-            if direct_motion is None and request.device_mcp is not None and re.fullmatch(
-                r"(?:请)?(?:再|继续)走(?:一步|一小步|一下)[。.!！]?", request.text.strip(),
-            ):
-                # Resolve an explicit repeat from the user's last movement request,
-                # never from an assistant's potentially ungrounded success claim.
-                for message in reversed(request.messages[:-1]):
-                    if message["role"] != "user":
-                        continue
-                    previous = _direct_motion_request(message["content"])
-                    if previous is not None:
-                        name, arguments, label = previous
-                        if name == "self.motion.drive":
-                            direct_motion = (name, {**arguments, "duration_ms": 500}, label)
-                        break
             if direct_motion is not None:
                 motion_name, motion_args, motion_label = direct_motion
                 result = json.loads(await self._execute(

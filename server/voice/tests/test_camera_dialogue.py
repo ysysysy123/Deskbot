@@ -563,6 +563,12 @@ async def test_motion_needs_explicit_acknowledgement(text, tool):
 @pytest.mark.parametrize("text,tool", [
     ("不要拍照", "self.camera.take_photo"),
     ("别给我拍照", "self.camera.take_photo"),
+    ("不拍照", "self.camera.take_photo"),
+    ("我没让你拍照", "self.camera.take_photo"),
+    ("你为什么要拍照？", "self.camera.take_photo"),
+    ("我昨天去拍照了", "self.camera.take_photo"),
+    ("介绍一下前进功能", "self.motion.drive"),
+    ("刚才你往后走了吗", "self.motion.drive"),
     ("怎么打开摄像头？", "self.camera.start"),
     ("不要往前走", "self.motion.drive"),
     ("请帮我记录", "self.camera.take_photo"),
@@ -588,7 +594,7 @@ async def test_negated_photo_does_not_reach_browser(aiohttp_client):
     assert [call["method"] for call in rpc] == ["tools/list"]
 
 
-@pytest.mark.parametrize("text", ["先拍照，再前进一步", "先前进一步，再左转", "往后走然后看看桌上有什么"])
+@pytest.mark.parametrize("text", ["前进再拍照", "先拍照，再前进一步", "先前进一步，再左转", "往后走然后看看桌上有什么"])
 async def test_compound_actions_ask_before_executing_any_step(text):
     device = FirmwareMcp(["self.camera.take_photo", "self.motion.drive", "self.motion.turn"], {})
     llm, completions = provider([])
@@ -630,3 +636,24 @@ async def test_drive_timeout_is_unconfirmed_without_replay():
     answer = "".join([part async for part in backend.stream(device_turn("前进一下", device))])
     assert "未确认" in answer and "失败" not in answer
     assert device.calls == ["self.motion.drive"]
+
+
+@pytest.mark.parametrize("text", ["停下，不要拍照", "先停下再拍照", "停下，然后前进", "马上停！"])
+async def test_stop_preempts_other_actions(text):
+    llm, completions = provider([])
+    device = FirmwareMcp(["self.motion.stop", "self.motion.drive", "self.camera.take_photo"],
+                         {"content": [{"type": "text", "text": "true"}]})
+    backend = CameraMcpDialogueBackend(llm, mcp_url="http://unused")
+    reply = "".join([part async for part in backend.stream(device_turn(text, device))])
+    assert device.calls == [("self.motion.stop", {})]
+    assert "已停止" in reply and not completions.calls
+
+
+async def test_repeat_after_stop_does_not_resurrect_old_motion():
+    llm, _ = provider([])
+    device = FirmwareMcp(["self.motion.drive"], {})
+    backend = CameraMcpDialogueBackend(llm, mcp_url="http://unused")
+    turn = device_turn("再走一步", device)
+    turn.messages[0:0] = [{"role": "user", "content": text} for text in ("前进", "停下")]
+    reply = "".join([part async for part in backend.stream(turn)])
+    assert "方向" in reply and not device.calls
