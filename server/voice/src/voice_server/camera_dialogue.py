@@ -285,7 +285,9 @@ class CameraMcpDialogueBackend:
                     client, request, ToolCall(uuid.uuid4().hex, direct_stop, "{}"),
                     available_names, device_tool_names,
                 ))
-                if result.get("success") is True:
+                if result.get("unconfirmed"):
+                    yield "设备未确认停止，请检查设备状态。"
+                elif result.get("success") is True:
                     yield "设备已停止。"
                 else:
                     reason = result.get("error") or result.get("tool_message") or "设备没有确认停止"
@@ -312,7 +314,9 @@ class CameraMcpDialogueBackend:
                     client, request, ToolCall(uuid.uuid4().hex, motion_name, self._text(motion_args)),
                     available_names, device_tool_names,
                 ))
-                if result.get("success") is True:
+                if result.get("unconfirmed"):
+                    yield f"设备未确认{motion_label}指令，请检查设备状态。"
+                elif result.get("success") is True:
                     yield f"设备已收到{motion_label}指令。"
                 else:
                     reason = result.get("error") or result.get("tool_message") or "设备没有确认执行"
@@ -404,7 +408,7 @@ class CameraMcpDialogueBackend:
                 summary = json.loads(result)
                 if summary.get("success") is False:
                     reason = summary.get("error") or summary.get("tool_message") or "设备未确认操作成功"
-                    yield f"设备操作失败：{reason}"
+                    yield reason if summary.get("unconfirmed") else f"设备操作失败：{reason}"
                     return
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
 
@@ -453,15 +457,22 @@ class CameraMcpDialogueBackend:
                     "name": call.name, "arguments": arguments,
                 })
         except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError):
+            if call.name in MOTION_COMMANDS:
+                return self._text({"success": False, "unconfirmed": True, "error": "设备连接中断或超时，未确认执行"})
             return self._text({"success": False, "error": "设备工具连接失败或响应超时"})
         except (ValueError, KeyError) as error:
             return self._text({"success": False, "error": str(error)})
         contents = result.get("content", [])
         structured = result.get("structuredContent") or {}
         summary = _tool_summary(result, device=call.name in device_tool_names, camera=call.name == "self.camera.take_photo")
-        if call.name in MOTION_COMMANDS and not motion_acknowledged(result):
-            summary["success"] = False
-            summary.setdefault("error", "设备未确认执行")
+        if call.name in MOTION_COMMANDS:
+            acknowledgement = motion_acknowledged(result)
+            if acknowledgement is None:
+                return self._text({"success": False, "unconfirmed": True, "error": "设备未确认执行"})
+            if not acknowledgement:
+                summary["success"] = False
+                if summary.get("error") in (None, "false", "true"):
+                    summary["error"] = "设备返回执行失败"
         if summary.get("success") is False:
             return self._text(summary)
         image = next((item for item in contents if item.get("type") == "image"), None)

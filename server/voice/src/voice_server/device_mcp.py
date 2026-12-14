@@ -15,8 +15,8 @@ _LOGGER = logging.getLogger(__name__)
 MOTION_COMMANDS = {"self.motion.drive", "self.motion.turn", "self.motion.stop"}
 
 
-def motion_acknowledged(result: dict[str, Any]) -> bool:
-    """Accept the firmware boolean or explicit structured success only."""
+def motion_acknowledged(result: dict[str, Any]) -> bool | None:
+    """Return None when the device provided neither confirmation nor failure."""
     if result.get("isError"):
         return False
     success = (result.get("structuredContent") or {}).get("success")
@@ -30,7 +30,7 @@ def motion_acknowledged(result: dict[str, Any]) -> bool:
             value = value.get("success")
         if isinstance(value, bool):
             return value and success is not False
-    return success is True
+    return success if isinstance(success, bool) else None
 
 
 class DeviceMcpBridge:
@@ -138,8 +138,6 @@ class DeviceMcpBridge:
                     value = None
                 if value is False or (isinstance(value, dict) and value.get("success") is False):
                     result["isError"] = True
-            if name in MOTION_COMMANDS and not motion_acknowledged(result):
-                result["isError"] = True
             if structured.get("success") is False:
                 result["isError"] = True
             summary = "\n".join(
@@ -147,7 +145,10 @@ class DeviceMcpBridge:
                 if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
             )[:300]
             call["summary"] = summary
-            if result.get("isError"):
+            if name in MOTION_COMMANDS and motion_acknowledged(result) is None:
+                call.update(status="error", error="设备未确认执行")
+                self._error = call["error"]
+            elif result.get("isError"):
                 call.update(status="error", error=summary or "设备工具执行失败")
                 self._error = call["error"]
             else:

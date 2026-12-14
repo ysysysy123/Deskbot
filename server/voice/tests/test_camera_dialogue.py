@@ -556,7 +556,7 @@ async def test_motion_needs_explicit_acknowledgement(text, tool):
     device = FirmwareMcp(["self.motion." + tool], {})
     backend = CameraMcpDialogueBackend(llm, mcp_url="http://unused")
     answer = "".join([part async for part in backend.stream(device_turn(text, device))])
-    assert "未确认" in answer
+    assert "未确认" in answer and "失败" not in answer
     assert len(device.calls) == 1
 
 
@@ -608,3 +608,25 @@ async def test_repeated_photo_calls_are_not_replayed(same_round):
     answer = "".join([part async for part in backend.stream(device_turn("请用相机留个影", device))])
     assert "重复" in answer or "分开" in answer
     assert len(device.calls) == (0 if same_round else 1)
+
+
+async def test_explicit_stop_failure_is_distinct_from_missing_ack():
+    llm, _ = provider([])
+    device = FirmwareMcp(["self.motion.stop"], {"content": [{"type": "text", "text": "false"}]})
+    backend = CameraMcpDialogueBackend(llm, mcp_url="http://unused")
+    answer = "".join([part async for part in backend.stream(device_turn("停下", device))])
+    assert "停止失败" in answer and "false" not in answer
+
+
+async def test_drive_timeout_is_unconfirmed_without_replay():
+    class SlowDevice(FirmwareMcp):
+        async def call_tool(self, name, arguments):
+            self.calls.append(name)
+            raise asyncio.TimeoutError()
+
+    device = SlowDevice(["self.motion.drive"], {})
+    llm, _ = provider([])
+    backend = CameraMcpDialogueBackend(llm, mcp_url="http://unused")
+    answer = "".join([part async for part in backend.stream(device_turn("前进一下", device))])
+    assert "未确认" in answer and "失败" not in answer
+    assert device.calls == ["self.motion.drive"]
