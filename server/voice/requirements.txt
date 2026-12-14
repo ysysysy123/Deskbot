@@ -7,5 +7,6 @@ onnxruntime>=1.17,<2
 opuslib_next==1.1.5
 funasr==1.2.7
 torch==2.2.2
+torchaudio==2.2.2
 openai==2.8.1
 edge-tts==7.3.1

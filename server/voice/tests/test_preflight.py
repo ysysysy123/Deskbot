@@ -25,6 +25,7 @@ def test_preflight_checks_only_selected_speech_backend(tmp_path, monkeypatch):
                      music=replace(base.music, enabled=False))
     checks = check_deployment(config)
     assert checks["tts_command"] and "ffmpeg" not in checks and "edge_tts" not in checks
+    assert "torchaudio" in checks
     assert not checks["asr_model"] and not checks["vad_model"]
     assert not check_deployment(base)["ffmpeg"]
     bad = replace(config, tts=TtsConfig(provider="command", command='"'))

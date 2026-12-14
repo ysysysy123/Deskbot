@@ -1,5 +1,6 @@
 """Offline checks only. Never connect to devices or model services."""
 
+from importlib.util import find_spec
 import os
 import shlex
 import shutil
@@ -19,6 +20,7 @@ def _storage_available(path: Path) -> bool:
 def check_deployment(config: AppConfig, *, release: bool = False) -> dict[str, bool]:
     local = readiness(config)
     checks = dict(local["packages"])
+    checks["torchaudio"] = find_spec("torchaudio") is not None
     checks.update(asr_model=local["asr_model"], vad_model=local["vad_model"])
     try:
         from voice_server.audio.opus import OpusCodec
