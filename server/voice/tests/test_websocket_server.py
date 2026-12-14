@@ -537,3 +537,12 @@ async def test_cancelled_drive_stop_ack_does_not_block_websocket_reader():
         await asyncio.wait_for(bridge._stop_task, 2)
         assert not bridge._motion_needs_stop
         assert not bridge._pending
+
+
+@pytest.mark.parametrize("authority", ["voice.example", "voice.example:8443", "[2001:db8::1]:9443"])
+def test_vision_uses_public_tls_origin_instead_of_internal_ota_port(authority):
+    base = AppConfig()
+    config = replace(base, server=replace(base.server, public_websocket_url=f"wss://{authority}/xiaozhi/v1/"),
+                     vision=replace(base.vision, enabled=True))
+    server = _server(config=config)
+    assert server._device_vision_capability(None) == {"url": f"https://{authority}/mcp/vision/explain"}

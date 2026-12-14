@@ -134,8 +134,13 @@ class VoiceWebSocketServer:
         if not hostname:
             hostname = connection.local_address[0]
         host = f"[{hostname}]" if ":" in hostname else hostname
-        scheme = "https" if public_url.scheme == "wss" else "http"
-        capability = {"url": f"{scheme}://{host}:{self.config.server.ota_port}/mcp/vision/explain"}
+        if public_url.scheme == "wss":
+            # TLS terminates at the public proxy, not the private OTA listener.
+            port = f":{public_url.port}" if public_url.port else ""
+            origin = f"https://{host}{port}"
+        else:
+            origin = f"http://{host}:{self.config.server.ota_port}"
+        capability = {"url": f"{origin}/mcp/vision/explain"}
         if self.config.auth.mode == "bearer":
             capability["token"] = self.config.auth.token
         return capability
