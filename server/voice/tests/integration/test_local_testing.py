@@ -424,3 +424,15 @@ async def test_device_diagnostics_proxy_preserves_session_and_errors(aiohttp_cli
     rejected = await client.post('/api/devices/exact-session/tools', json={'name':'self.sensor.get_imu'}, headers={'Origin':'https://unrelated.example'})
     assert rejected.status == 403
     assert len(received) == 1
+
+
+async def test_health_requires_accepted_hello_not_just_http_upgrade(aiohttp_client, unused_tcp_port):
+    async with voice_peer(unused_tcp_port) as (config, *_):
+        local = await aiohttp_client(create_ota_app(config))
+        wrong = replace(config, auth=replace(config.auth, token="invalid"),
+                        server=replace(config.server, ota_host="127.0.0.1", ota_port=local.server.port),
+                        llm=replace(config.llm, base_url=str(local.make_url("/"))))
+        client = await aiohttp_client(create_local_test_app(wrong))
+        health = await (await client.get("/api/health")).json()
+        assert health["voice"]["ok"] is False
+        assert health["ota"]["ok"] is True

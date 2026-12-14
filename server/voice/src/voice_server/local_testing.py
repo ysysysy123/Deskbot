@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
 
 from voice_server.config import AppConfig
 from voice_server.compat import wait_for
@@ -29,6 +29,28 @@ def _local_host(host: str) -> str:
     if host in {"0.0.0.0", "::", ""}:
         return "127.0.0.1"
     return f"[{host}]" if ":" in host else host
+
+
+async def probe_voice(config: AppConfig) -> dict[str, object]:
+    """Check application-level acceptance. A rejected device can still upgrade to WS."""
+    url = f"ws://{_local_host(config.server.host)}:{config.server.ws_port}/xiaozhi/v1/"
+    headers = {"Device-Id": "deskbot-health-probe", "Client-Id": "deskbot-local-test"}
+    if config.auth.mode == "bearer":
+        headers["Authorization"] = f"Bearer {config.auth.token}"
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=3)) as client:
+            async with client.ws_connect(url, headers=headers, max_msg_size=65536) as ws:
+                await ws.send_json(HELLO)
+                message = await ws.receive(timeout=3)
+                if message.type == WSMsgType.TEXT:
+                    reply = json.loads(message.data)
+                    if (isinstance(reply, dict) and reply.get("type") == "hello"
+                            and reply.get("version") == 1 and reply.get("session_id")
+                            and reply.get("audio_params") == {**HELLO["audio_params"], "sample_rate": 24000}):
+                        return {"ok": True, "detail": "语音握手通过，模型效果需发起对话验证"}
+    except (ClientError, OSError, asyncio.TimeoutError, ValueError):
+        return {"ok": False, "detail": "语音服务不可达或握手超时"}
+    return {"ok": False, "detail": "语音握手未通过，请检查设备认证、连接上限和音频配置"}
 
 
 class BrowserCodec:
@@ -115,18 +137,6 @@ def create_local_test_app(
         })
 
     async def health(request: web.Request) -> web.Response:
-        async def probe_voice():
-            headers = {"Device-Id": "deskbot-health-probe", "Client-Id": "deskbot-local-test"}
-            if config.auth.mode == "bearer" and config.auth.token:
-                headers["Authorization"] = f"Bearer {config.auth.token}"
-            try:
-                async with ClientSession(timeout=ClientTimeout(total=2)) as client:
-                    async with client.ws_connect(voice_url, headers=headers, max_msg_size=65536):
-                        pass
-                return {"ok": True, "detail": "语音端口可连接；模型效果需发起对话验证"}
-            except (OSError, TimeoutError):
-                return {"ok": False, "detail": "语音服务未启动或端口不可达"}
-
         async def probe_ota():
             try:
                 async with ClientSession(timeout=ClientTimeout(total=2)) as client:
@@ -156,7 +166,7 @@ def create_local_test_app(
             except Exception:
                 return {"ok": False, "detail": "LLM 模型列表不可达；可运行 LLM 测速验证"}
 
-        voice, ota, llm = await asyncio.gather(probe_voice(), probe_ota(), probe_llm())
+        voice, ota, llm = await asyncio.gather(probe_voice(config), probe_ota(), probe_llm())
         return web.json_response({"voice": voice, "ota": ota, "llm": llm})
 
     async def devices(request: web.Request) -> web.Response:
