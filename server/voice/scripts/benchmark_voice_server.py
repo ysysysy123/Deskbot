@@ -14,12 +14,37 @@ import time
 from benchmark_voice_segments import distribution
 
 
+def offline_application(config):
+    """Use real local recognition, with no external dialogue, tools or synthesis."""
+    from unittest.mock import patch
+    from voice_server.app import ServerApplication
+
+    if not (Path(config.asr.model_path) / "model.pt").is_file():
+        raise ValueError("offline benchmark requires local SenseVoice weights")
+
+    class Reply:
+        async def stream(self, messages, **kwargs):
+            yield "离线测试。"
+
+    class Audio:
+        async def synthesize(self, text):
+            yield bytes(2880)
+
+    config = replace(config, mcp=replace(config.mcp, enabled=False),
+                     music=replace(config.music, enabled=False),
+                     tts=replace(config.tts, provider="edge"))
+    with patch("voice_server.app.OpenAICompatibleLLMProvider", return_value=Reply()), \
+         patch("voice_server.app.EdgeTTSProvider", return_value=Audio()):
+        return ServerApplication.from_config(config)
+
+
 async def run(args):
     import opuslib_next
     import websockets
     from voice_server.app import ServerApplication
     from voice_server.config import load_config
     from voice_server.performance import read_audio
+    from voice_server.session import public_timings
 
     config = load_config(args.config)
     pcm = await read_audio(args.audio)
@@ -28,6 +53,10 @@ async def run(args):
     encoder = opuslib_next.Encoder(16000, 1, opuslib_next.APPLICATION_VOIP)
     packets = [encoder.encode(pcm[offset:offset + 1920].ljust(1920, b"\0"), 960)
                for offset in range(0, len(pcm), 1920)]
+    if args.offline:
+        # Feed the automatic endpoint one frame at a time after the source ends.
+        padding = [encoder.encode(bytes(1920), 960)
+                   for _ in range(config.vad.min_silence_duration_ms // 60 + 20)]
     runs = []
     with tempfile.TemporaryDirectory(prefix="deskbot-websocket-bench-") as directory:
         # All listeners use private ephemeral ports; production config/data stay untouched.
@@ -37,7 +66,7 @@ async def run(args):
             auth=replace(config.auth, mode="none", token="", allowed_devices=()),
             memory=replace(config.memory, database_path=str(Path(directory) / "memory.db")))
         startup = time.monotonic()
-        application = ServerApplication.from_config(isolated)
+        application = offline_application(isolated) if args.offline else ServerApplication.from_config(isolated)
         await application.start()
         startup_ms = round((time.monotonic() - startup) * 1000, 1)
         server = application._listeners[0]
@@ -53,15 +82,38 @@ async def run(args):
                     hello = json.loads(await client.recv())
                     session = next(session for session in application._websocket_server._active_sessions.values()
                                    if session.session_id == hello["session_id"])
-                    await client.send('{"type":"listen","state":"start","mode":"manual"}')
-                    for packet in packets:
+                    mode = "auto" if args.offline else "manual"
+                    await client.send(json.dumps({"type": "listen", "state": "start", "mode": mode}))
+                    stream_start = time.monotonic()
+                    for n, packet in enumerate(packets):
+                        if args.offline:
+                            await asyncio.sleep(max(0, stream_start + n * .06 - time.monotonic()))
                         await client.send(packet)
-                    await client.send('{"type":"listen","state":"stop"}')
+                    if not args.offline:
+                        await client.send('{"type":"listen","state":"stop"}')
                     submitted = time.monotonic()
+                    if args.offline:
+                        for packet in padding:
+                            await asyncio.sleep(.06)
+                            if session.last_turn is not None:
+                                break
+                            await client.send(packet)
+                        await asyncio.sleep(0)
+                        if session.last_turn is None:
+                            runs.append({"run": index + 1 - args.warmup, "warmup": warmup,
+                                         "metrics": {"status": "no_endpoint"}})
+                            continue
                     first_audio, received = None, 0
                     timeout = config.asr.timeout_s + config.llm.timeout_s + config.tts.timeout_s + 30
                     while True:
-                        raw = await asyncio.wait_for(client.recv(), timeout)
+                        if args.offline and session.last_turn["status"] == "no_input":
+                            break
+                        try:
+                            raw = await asyncio.wait_for(client.recv(), .2 if args.offline else timeout)
+                        except asyncio.TimeoutError:
+                            if not args.offline or time.monotonic() - submitted > timeout:
+                                raise
+                            continue
                         if isinstance(raw, bytes):
                             received += 1
                             if first_audio is None:
@@ -72,7 +124,7 @@ async def run(args):
                                 break
                     client_total = (time.monotonic() - submitted) * 1000
                     await session.wait_until_idle()
-                    metrics = {key: value for key, value in (session.last_turn or {}).items() if key != "input_text"}
+                    metrics = public_timings(session.last_turn or {})
                     metrics.update(client_submit_to_first_audio_ms=round(first_audio, 1) if first_audio is not None else None,
                                    client_submit_to_stop_ms=round(client_total, 1), received_audio_packets=received)
                     runs.append({"run": index + 1 - args.warmup, "warmup": warmup, "metrics": metrics})
@@ -80,7 +132,7 @@ async def run(args):
             wall_s = time.monotonic() - wall_started
             cpu_s = time.process_time() - cpu_started
             asr = application._websocket_server._asr
-            device = getattr(asr._model, "kwargs", {}).get("device")
+            device = getattr(getattr(asr, "_model", None), "kwargs", {}).get("device")
             torch = sys.modules.get("torch")
             gpu_allocated = torch.cuda.max_memory_allocated() / 1048576 if torch is not None and torch.cuda.is_available() else None
             resources = {"provider_startup_ms": startup_ms, "process_peak_rss_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
@@ -95,13 +147,16 @@ async def run(args):
             "first_audio_ms", "total_ms", "output_audio_ms", "tts_requests", "client_submit_to_first_audio_ms", "client_submit_to_stop_ms")
     summary = {key: distribution([row[key] for row in selected if isinstance(row.get(key), (int, float))])
                for key in keys if any(isinstance(row.get(key), (int, float)) for row in selected)}
-    return {"ok": len(selected) == args.repeat, "model": config.llm.model, "tts_provider": config.tts.provider,
-            "input_audio": args.audio.name, "input_audio_seconds": round(len(pcm) / 32000, 3),
+    return {"ok": len(selected) == args.repeat, "model": "fixture" if args.offline else config.llm.model,
+            "tts_provider": "fixture" if args.offline else config.tts.provider,
+            "input_audio": "local" if args.offline else args.audio.name, "input_audio_seconds": round(len(pcm) / 32000, 3),
             "repeat": args.repeat, "warmup": args.warmup, "successful_measured_turns": len(selected),
-            "scenario": "real ASR/LLM/TTS/Opus through an isolated loopback WebSocket server, one client at a time",
+            "scenario": ("offline Silero/SenseVoice/Opus, fixed reply and single silent output frame" if args.offline
+                         else "real ASR/LLM/TTS/Opus through an isolated loopback WebSocket server, one client at a time"),
             "notes": ["Each turn uses a fresh synthetic device ID; no prior context; warmups excluded from percentiles.",
                       "Fixed input audio and configured reply constraints; generated answer lengths can differ.",
-                      "No live microphone, VAD endpoint wait, ESP32, speaker or acoustic echo in this scenario.",
+                      ("60 ms paced frames. Client timer starts after final file frame, includes remaining endpoint wait." if args.offline
+                       else "No live microphone, VAD endpoint wait, ESP32, speaker or acoustic echo in this scenario."),
                       "Listeners use ephemeral ports and temporary SQLite; existing service/config/history are not modified.",
                       "CPU is process core-equivalent percentage across serial turns; GPU memory is allocated peak for this process, not total device usage."],
             "resources": resources, "summary": summary, "runs": runs}
@@ -111,6 +166,7 @@ def main():
     parser = argparse.ArgumentParser(description="临时随机端口服务器上的真实语音 WebSocket 串行测速")
     parser.add_argument("audio", type=Path)
     parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[1] / "config.yaml")
+    parser.add_argument("--offline", action="store_true", help="local VAD/ASR with simulated dialogue and audio")
     parser.add_argument("--repeat", type=int, default=30)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--json", type=Path, required=True)
