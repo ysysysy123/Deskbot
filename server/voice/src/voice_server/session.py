@@ -135,6 +135,7 @@ class VoiceSession:
         self._tts_started = False
         self._turn_generation = 0
         self._closed = False
+        self._ending_speech = False
         self.last_turn: dict[str, Any] | None = None
         self._turn_started_at = 0.0
 
@@ -154,6 +155,12 @@ class VoiceSession:
             await self.handle_text(message.text)
             return
         if message.state == "start":
+            # A client can start its next turn as soon as tts.stop arrives,
+            # while the previous pipeline is still committing the reply.
+            if self._ending_speech:
+                await self.wait_until_idle()
+                if self._closed:
+                    return
             if message.mode == "manual":
                 if self.state is SessionState.IDLE:
                     await self._prepare_turn(message.mode)
@@ -413,6 +420,7 @@ class VoiceSession:
                     pass
                 else:
                     self._tts_started = False
+            self._ending_speech = False
             if self._is_current(generation):
                 self._state_machine.abort()
                 self._clear_recording()
@@ -715,6 +723,8 @@ class VoiceSession:
     async def _send_json(self, generation: int, message: dict[str, object]) -> bool:
         if not self._is_current(generation):
             return False
+        if message.get("type") == "tts" and message.get("state") == "stop":
+            self._ending_speech = asyncio.current_task() is self._pipeline_task
         if message.get("type") == "tts" and message.get("state") == "start":
             message = {**message, "turn_id": f"{self.session_id}:{generation}"}
         await self._transport.send_json(message)
