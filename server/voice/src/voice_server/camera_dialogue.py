@@ -55,14 +55,17 @@ _DEVICE_TOOL_INSTRUCTIONS = (
 )
 
 
+def _discussion_or_denial(text: str) -> bool:
+    return bool(re.search(r"不要|不用|不需要|无需|不许|禁止|(?<!特)别(?:再|给|帮|去|用|打|开|拍|看|动|走|向|往|前|后|左|右|转|关|停)|不想", text)
+                or re.match(r"^(?:请问)?(?:如何|怎样|怎么)", text.strip()))
+
+
 def _direct_camera_tool(text: str) -> str | None:
     """Execute clear device requests even if the chat model omits its tool call."""
     text = text.strip()
     # Questions about using the camera and negative instructions are discussion,
     # not permission to capture a new image.
-    if re.search(r"不要|不用|不需要|无需|别(?:打开|开启|拍|看)", text):
-        return None
-    if re.match(r"(?:请问)?(?:如何|怎样|怎么)", text):
+    if _discussion_or_denial(text):
         return None
     for pattern in _CAMERA_SWITCH_COMMANDS:
         command = pattern.fullmatch(text)
@@ -195,6 +198,23 @@ class CameraMcpDialogueBackend:
 
     async def stream(self, request: TurnRequest) -> AsyncIterator[str]:
         messages: list[dict[str, Any]] = [dict(message) for message in request.messages]
+        direct_camera = _direct_camera_tool(request.text)
+        denied = _discussion_or_denial(request.text)
+        camera_requested = direct_camera in {"self_camera_start", "self_camera_take_photo"} or (
+            not denied and bool(re.search(r"留个?影|自拍|照相|拍张照片", request.text))
+        )
+        motion_requested = not denied and bool(re.search(
+            r"前进|后退|[往向][前后左右]|左转|右转|前走|移动|转向|(?:再|继续)走", request.text,
+        ))
+
+        def permitted(name: str) -> bool:
+            if name in {"self_camera_take_photo", "self.camera.take_photo", "self_camera_start", "self.camera.start"}:
+                return camera_requested
+            if name in {"self.camera.stop", "self_camera_stop", "self.motion.stop"}:
+                return not denied
+            if name in {"self.motion.drive", "self.motion.turn"}:
+                return motion_requested
+            return True
         async with aiohttp.ClientSession(timeout=self._timeout) as client:
             browser_tools: list[dict[str, Any]] = []
             if request.device_mcp is None:
@@ -203,7 +223,7 @@ class CameraMcpDialogueBackend:
                     browser_tools = [{"type": "function", "function": {
                         "name": tool["name"], "description": tool.get("description", ""),
                         "parameters": tool.get("inputSchema", {"type": "object", "properties": {}}),
-                    }} for tool in listed.get("tools", []) if tool.get("name") in _CAMERA_TOOLS]
+                    }} for tool in listed.get("tools", []) if tool.get("name") in _CAMERA_TOOLS and permitted(tool["name"])]
                 except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError):
                     browser_tools = []
             device_tools: list[dict[str, Any]] = []
@@ -213,7 +233,7 @@ class CameraMcpDialogueBackend:
                     device_list = await request.device_mcp.list_tools()
                     declared = [tool for tool in device_list.get("tools", [])
                         if isinstance(tool, dict) and isinstance(tool.get("name"), str)
-                        and tool["name"].startswith("self.")
+                        and tool["name"].startswith("self.") and permitted(tool["name"])
                         and tool.get("annotations", {}).get("audience") != ["user"]]
                     device_tool_names = {tool["name"] for tool in declared}
                     device_tools = [{"type": "function", "function": {
@@ -282,7 +302,6 @@ class CameraMcpDialogueBackend:
                     reason = result.get("error") or result.get("tool_message") or "设备没有确认执行"
                     yield f"设备{motion_label}失败：{reason}"
                 return
-            direct_camera = _direct_camera_tool(request.text)
             if request.device_mcp is not None and direct_camera == "self_camera_start" and "self.camera.start" not in device_tool_names:
                 direct_camera = "self_camera_take_photo"
             if request.device_mcp is not None and direct_camera == "self_camera_stop" and "self.camera.stop" not in device_tool_names:

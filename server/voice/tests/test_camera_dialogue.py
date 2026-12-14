@@ -125,7 +125,7 @@ async def test_camera_tool_rounds_aggregate_args_route_session_and_keep_images_o
         client=SimpleNamespace(chat=SimpleNamespace(completions=VisionCompletions())),
     )
     backend = CameraMcpDialogueBackend(llm, mcp_url=url, vision=vision)
-    turn = request()
+    turn = request("请用相机留个影")
     turn.messages[:0] = [
         {"role": "system", "content": "请用简短的中文回答。"},
         {"role": "system", "content": "此前对话摘要：用户正在测试摄像头。"},
@@ -190,7 +190,7 @@ async def test_tool_failure_and_missing_vision_report_the_actual_result(aiohttp_
         [chunk("实际结果")],
     ])
     backend = CameraMcpDialogueBackend(llm, mcp_url=url)
-    output = [part async for part in backend.stream(request())]
+    output = [part async for part in backend.stream(request("请帮我留个影"))]
     if result.get("isError"):
         assert output == [f"设备操作失败：{expected}"]
         assert len(completions.calls) == 1
@@ -206,7 +206,7 @@ async def test_tool_round_limit_allows_final_answer_without_further_tools(aiohtt
         [chunk(name="self_camera_start", arguments="{}", call_id="open")], [chunk("摄像头已打开。")],
     ])
     backend = CameraMcpDialogueBackend(llm, mcp_url=url, max_tool_rounds=1)
-    assert [part async for part in backend.stream(request())] == ["摄像头已打开。"]
+    assert [part async for part in backend.stream(request("请用相机留个影"))] == ["摄像头已打开。"]
     assert len(rpc_calls) == 2
     assert "tools" not in completions.calls[-1]
 
@@ -229,7 +229,7 @@ async def test_abort_closes_tool_stream_and_does_not_execute_partial_call(aiohtt
     gate = asyncio.Event()
     llm, completions = provider([[chunk("我来看看。"), chunk(name="self_camera_take_photo", arguments='{"', call_id="photo"), gate]])
     backend = CameraMcpDialogueBackend(llm, mcp_url=url)
-    stream = backend.stream(request())
+    stream = backend.stream(request("请用相机留个影"))
     waiting = asyncio.create_task(anext(stream))
     await completions.waiting.wait()
     waiting.cancel()
@@ -276,7 +276,7 @@ async def test_tool_round_holds_success_claim_until_device_result():
 
 
 async def test_tool_available_plain_answer_waits_until_no_call_is_confirmed(aiohttp_client):
-    url, rpc_calls = await mcp_server(aiohttp_client, [])
+    url, rpc_calls = await mcp_server(aiohttp_client, [], tools=[{"name": "self_camera_status"}])
     gate = asyncio.Event()
     llm, completions = provider([[chunk("你好"), gate, chunk("。")]])
     backend = CameraMcpDialogueBackend(llm, mcp_url=url)
@@ -551,3 +551,31 @@ async def test_motion_needs_explicit_acknowledgement(text, tool):
     answer = "".join([part async for part in backend.stream(device_turn(text, device))])
     assert "未确认" in answer
     assert len(device.calls) == 1
+
+
+@pytest.mark.parametrize("text,tool", [
+    ("不要拍照", "self.camera.take_photo"),
+    ("别给我拍照", "self.camera.take_photo"),
+    ("怎么打开摄像头？", "self.camera.start"),
+    ("不要往前走", "self.motion.drive"),
+    ("请帮我记录", "self.camera.take_photo"),
+])
+async def test_model_cannot_override_device_intent(text, tool):
+    device = FirmwareMcp([tool, "self.sensor.get_imu"], {})
+    name = "device_" + tool.replace(".", "_")
+    llm, completions = provider([[
+        chunk(name=name, arguments='{"duration_ms":500}', call_id="ignored"),
+    ]])
+    backend = CameraMcpDialogueBackend(llm, mcp_url="http://unused")
+    answer = "".join([part async for part in backend.stream(device_turn(text, device))])
+    assert not device.calls
+    assert name not in {item["function"]["name"] for item in completions.calls[0]["tools"]}
+    assert "失败" in answer
+
+
+async def test_negated_photo_does_not_reach_browser(aiohttp_client):
+    url, rpc = await mcp_server(aiohttp_client, [])
+    llm, _ = provider([[chunk(name="self_camera_take_photo", arguments="{}", call_id="photo")]])
+    backend = CameraMcpDialogueBackend(llm, mcp_url=url)
+    _ = [part async for part in backend.stream(request("不要拍照"))]
+    assert [call["method"] for call in rpc] == ["tools/list"]
