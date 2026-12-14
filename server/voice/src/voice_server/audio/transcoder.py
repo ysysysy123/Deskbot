@@ -8,13 +8,16 @@ class TranscodeError(RuntimeError):
     pass
 
 
-async def _kill_and_reap(process: Any) -> None:
+async def kill_and_reap(process: Any) -> None:
     """Kill and reap a child even when the caller is being cancelled."""
     stdin = getattr(process, "stdin", None)
     if stdin is not None and not stdin.is_closing():
         stdin.close()
     if process.returncode is None:
-        process.kill()
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
     for stream in (getattr(process, "stdout", None), getattr(process, "stderr", None)):
         transport = getattr(stream, "_transport", None)
         if transport is not None:
@@ -71,7 +74,7 @@ class FFmpegTranscoder:
                 # user interrupts a turn.  Reap the killed child directly;
                 # waiting on a second communicate can inherit the cancelled
                 # pipe readers and never finish.
-                await _kill_and_reap(process)
+                await kill_and_reap(process)
         if process.returncode:
             raise TranscodeError(stderr.decode(errors="replace"))
         return stdout
@@ -128,4 +131,4 @@ class FFmpegTranscoder:
             # readers are already cancelled above, so a second communicate
             # would only reintroduce cancellation races during interruption.
             if process.returncode is None:
-                await _kill_and_reap(process)
+                await kill_and_reap(process)

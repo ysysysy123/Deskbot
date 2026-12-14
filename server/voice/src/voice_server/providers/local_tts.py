@@ -5,6 +5,8 @@ import shlex
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
+from voice_server.audio.transcoder import kill_and_reap
+
 
 class LocalTTSError(RuntimeError):
     pass
@@ -40,7 +42,7 @@ class LocalCommandTTSProvider:
             *self._argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         try:
             process.stdin.write(text.encode("utf-8"))
@@ -70,28 +72,11 @@ class LocalCommandTTSProvider:
             if pending:
                 received = True
                 yield pending
-            stderr = await process.stderr.read()
             return_code = await process.wait()
             if return_code:
-                detail = stderr.decode(errors="replace").strip()
-                raise LocalTTSError(detail or "local TTS command failed")
+                raise LocalTTSError(f"local TTS exited with code {return_code}")
             if not received:
                 raise LocalTTSError("local TTS returned no audio")
-        except asyncio.CancelledError:
-            await self._terminate(process)
-            raise
         finally:
-            if getattr(process, "returncode", None) is None:
-                await self._terminate(process)
-
-    @staticmethod
-    async def _terminate(process: Any) -> None:
-        if getattr(process, "returncode", None) is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-        try:
-            await process.wait()
-        except ProcessLookupError:
-            pass
+            if process.returncode is None:
+                await kill_and_reap(process)
