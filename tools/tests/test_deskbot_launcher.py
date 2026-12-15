@@ -106,3 +106,12 @@ def test_child_output_is_persisted_and_exit_is_reported(tmp_path, monkeypatch):
             break
     assert "Deskbot log probe" in (tmp_path / "probe.log").read_text()
     assert any(event[0] == "process_exit" and event[1] == "probe" and event[3] == 0 for event in observed)
+
+
+def test_vision_key_fallback_is_restricted_to_the_text_endpoint(monkeypatch):
+    settings = {"VOICE_LLM_BASE_URL": "https://chat.invalid/v1", "VOICE_LLM_API_KEY": "fixture",
+                "VOICE_VISION_BASE_URL": "https://vision.invalid/v1"}
+    monkeypatch.setattr(launcher, "dotenv_values", lambda *args, **kwargs: settings)
+    assert not launcher.zhipu_settings()["vision_api_key"]
+    settings["VOICE_VISION_BASE_URL"] = "https://chat.invalid/v1/"
+    assert launcher.zhipu_settings()["vision_api_key"] == "fixture"

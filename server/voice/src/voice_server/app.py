@@ -70,6 +70,8 @@ class ServerApplication:
         # load_config must read VOICE_OPUS_DLL_DIR before the native codec imports.
         from voice_server.audio.opus import OpusCodec
 
+        # ONNX weights are shared. Each stream retains its own recurrent state.
+        vad_session = SileroVADProvider.create_session(config.vad.model_path)
         memory_store = SQLiteMemoryProvider(
             Path(config.memory.database_path),
             context_limit=config.memory.context_limit,
@@ -90,10 +92,12 @@ class ServerApplication:
             timeout_s=config.llm.timeout_s,
             max_retries=config.llm.max_retries,
         )
+        vision_url = config.vision.base_url or config.llm.base_url
+        shared_endpoint = vision_url.rstrip("/") == config.llm.base_url.rstrip("/")
         vision = OpenAICompatibleVisionProvider(
-            base_url=config.vision.base_url or config.llm.base_url,
+            base_url=vision_url,
             model=config.vision.model,
-            api_key=config.vision.api_key or config.llm.api_key,
+            api_key=config.vision.api_key or (config.llm.api_key if shared_endpoint else ""),
             timeout_s=config.vision.timeout_seconds,
         ) if dialogue_backend is None and config.mcp.enabled and config.vision.enabled else None
         if dialogue_backend is None and config.mcp.enabled:
@@ -136,6 +140,7 @@ class ServerApplication:
             codec_factory=OpusCodec,
             vad_factory=lambda: SileroVADProvider(
                 config.vad.model_path,
+                inference_session=vad_session,
                 speech_threshold=config.vad.speech_threshold,
                 silence_threshold=config.vad.silence_threshold,
             ),
@@ -146,6 +151,7 @@ class ServerApplication:
             "status": "starting",
             "providers": {
                 "asr": "loaded",
+                "vad": "loaded",
                 "llm": "configured",
                 "tts": config.tts.provider,
             },
@@ -262,7 +268,7 @@ class _AiohttpListener:
 
 
 async def _start_aiohttp(app: web.Application, host: str, port: int) -> _AiohttpListener:
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
         site = web.TCPSite(runner, host, port)

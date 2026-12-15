@@ -19,6 +19,18 @@ from voice_server.protocol.state import SessionState, SessionStateMachine
 _LOGGER = logging.getLogger(__name__)
 
 
+def public_timings(metrics: dict[str, Any]) -> dict[str, Any]:
+    """Keep numeric timings and stage names, never transcripts or tool/provider errors."""
+    record = {key: value for key, value in metrics.items()
+              if isinstance(value, (int, float)) or key in {"status", "error_stage"}}
+    if metrics.get("tool_calls"):
+        record["tool_calls"] = [
+            {key: call[key] for key in ("status", "duration_ms") if key in call}
+            for call in metrics["tool_calls"]
+        ]
+    return record
+
+
 class SessionLimitError(ValueError):
     close_code = 1009
 
@@ -123,6 +135,7 @@ class VoiceSession:
         self._tts_started = False
         self._turn_generation = 0
         self._closed = False
+        self._ending_speech = False
         self.last_turn: dict[str, Any] | None = None
         self._turn_started_at = 0.0
 
@@ -142,6 +155,12 @@ class VoiceSession:
             await self.handle_text(message.text)
             return
         if message.state == "start":
+            # A client can start its next turn as soon as tts.stop arrives,
+            # while the previous pipeline is still committing the reply.
+            if self._ending_speech:
+                await self.wait_until_idle()
+                if self._closed:
+                    return
             if message.mode == "manual":
                 if self.state is SessionState.IDLE:
                     await self._prepare_turn(message.mode)
@@ -271,6 +290,7 @@ class VoiceSession:
             metrics["input_text"] = text
             # Local ASR may return only punctuation for background noise.
             if not text or (transcript is None and not any(char.isalnum() for char in text)):
+                metrics["status"] = "no_input"
                 return
             if not await self._send_json(generation, make_stt(self.session_id, text)):
                 return
@@ -287,7 +307,7 @@ class VoiceSession:
             music_query = extract_music_query(text)
             if music_query is not None and self._music is not None:
                 stage = "music"
-                _LOGGER.info("Music request from %s: %s", self.device_id, music_query)
+                _LOGGER.info("Music request: session=%s", self.session_id)
                 track = await wait_for(
                     self._music.search(music_query), self._music_search_timeout_s
                 )
@@ -351,7 +371,8 @@ class VoiceSession:
             raise
         except Exception as error:
             metrics.update(status="error", error_stage=stage, error=type(error).__name__)
-            _LOGGER.exception("Voice turn failed: session=%s turn=%s stage=%s", self.session_id, generation, stage)
+            _LOGGER.error("Voice turn failed: session=%s turn=%s stage=%s error=%s",
+                          self.session_id, generation, stage, type(error).__name__)
             if not tts_failed and self._is_current(generation):
                 try:
                     if self.state is SessionState.RECOGNIZING:
@@ -391,7 +412,7 @@ class VoiceSession:
                 else:
                     metrics["status"] = "success"
             _LOGGER.info("Voice turn timings: session=%s turn=%s metrics=%s", self.session_id, generation,
-                         {key: value for key, value in metrics.items() if key != "input_text"})
+                         public_timings(metrics))
             if self._tts_started and self._is_current(generation):
                 try:
                     await self._send_json(generation, make_tts(self.session_id, "stop"))
@@ -399,6 +420,7 @@ class VoiceSession:
                     pass
                 else:
                     self._tts_started = False
+            self._ending_speech = False
             if self._is_current(generation):
                 self._state_machine.abort()
                 self._clear_recording()
@@ -701,6 +723,8 @@ class VoiceSession:
     async def _send_json(self, generation: int, message: dict[str, object]) -> bool:
         if not self._is_current(generation):
             return False
+        if message.get("type") == "tts" and message.get("state") == "stop":
+            self._ending_speech = asyncio.current_task() is self._pipeline_task
         if message.get("type") == "tts" and message.get("state") == "start":
             message = {**message, "turn_id": f"{self.session_id}:{generation}"}
         await self._transport.send_json(message)

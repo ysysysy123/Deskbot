@@ -27,18 +27,24 @@ def create_ota_app(
             return web.json_response({"success": False, "error": "视觉模型未启用，请在启动器选择视觉版。"}, status=503)
         if request.content_type != "multipart/form-data":
             return web.json_response({"success": False, "error": "需要上传 multipart/form-data 照片。"}, status=400)
-        question, image, mime_type = "", bytearray(), "image/jpeg"
+        fields = {}
+        mime_type = "image/jpeg"
         try:
             reader = await request.multipart()
             async for part in reader:
-                if part.name == "question":
-                    question = (await part.text())[:2000]
-                elif part.name == "file":
+                name = getattr(part, "name", None)
+                if name not in {"question", "file"} or name in fields:
+                    return web.json_response({"success": False, "error": "照片上传字段无效。"}, status=400)
+                limit = 8192 if name == "question" else 4 * 1024 * 1024
+                if name == "file":
                     mime_type = part.headers.get("Content-Type", "image/jpeg")
-                    while chunk := await part.read_chunk():
-                        image.extend(chunk)
-                        if len(image) > 4 * 1024 * 1024:
-                            raise web.HTTPRequestEntityTooLarge(max_size=4 * 1024 * 1024, actual_size=len(image))
+                body = fields[name] = bytearray()
+                while chunk := await part.read_chunk():
+                    body.extend(chunk)
+                    if len(body) > limit:
+                        raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=len(body))
+            question = fields.get("question", b"").decode("utf-8")[:2000]
+            image = fields.get("file")
             if not image:
                 return web.json_response({"success": False, "error": "没有收到照片。"}, status=400)
             description = await vision.describe(base64.b64encode(image).decode("ascii"), mime_type, question)

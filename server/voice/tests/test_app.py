@@ -1,4 +1,6 @@
 import asyncio
+import os
+import sys
 from dataclasses import replace
 
 import pytest
@@ -413,6 +415,7 @@ async def test_run_application_stops_when_cancelled_during_start():
 
 def test_from_config_constructs_dependencies_without_loading_real_models(monkeypatch):
     constructed = []
+    monkeypatch.setattr(app_module.SileroVADProvider, "create_session", staticmethod(lambda path: object()))
 
     class Store:
         def __init__(self, path, *, context_limit, max_messages_per_device, context_max_chars, facts_max_chars, facts_limit):
@@ -449,6 +452,7 @@ def test_from_config_constructs_dependencies_without_loading_real_models(monkeyp
 
 @pytest.fixture
 def configured_provider_fakes(monkeypatch):
+    monkeypatch.setattr(app_module.SileroVADProvider, "create_session", staticmethod(lambda path: object()))
     created = {}
 
     def constructor(name):
@@ -535,3 +539,66 @@ async def test_camera_config_allows_capture_without_visual_model(configured_prov
     assert backend._vision is None
     assert "vision" not in configured_provider_fakes
     await application.stop()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX service termination")
+async def test_sigterm_runs_application_cleanup_in_child_process():
+    code = """
+import asyncio
+from voice_server.__main__ import run_application
+
+class Service:
+    async def start(self):
+        print('started', flush=True)
+
+    async def stop(self):
+        print('stopped', flush=True)
+
+asyncio.run(run_application(Service()))
+"""
+    from pathlib import Path
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", code, stdout=asyncio.subprocess.PIPE,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
+    try:
+        assert await asyncio.wait_for(child.stdout.readline(), 5) == b"started\n"
+        child.terminate()
+        output, _ = await asyncio.wait_for(child.communicate(), 5)
+        assert output == b"stopped\n"
+        assert child.returncode == 0
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+
+
+def test_vad_loaded_before_ready_with_independent_device_streams(configured_provider_fakes, monkeypatch):
+    loads = []
+
+    def load(path):
+        loads.append(path)
+        return object()
+
+    monkeypatch.setattr(app_module.SileroVADProvider, "create_session", staticmethod(load))
+    application = ServerApplication.from_config(AppConfig())
+    assert loads == [AppConfig().vad.model_path]
+    new_vad = application._websocket_server._vad_factory
+    first, second = new_vad(), new_vad()
+    assert first._session is second._session
+    first._state.fill(1)
+    first._context.fill(1)
+    assert not second._state.any() and not second._context.any()
+    assert len(loads) == 1
+
+
+async def test_separate_vision_endpoint_never_inherits_text_key(configured_provider_fakes):
+    base = AppConfig()
+    config = replace(base, llm=replace(base.llm, api_key="text-only"),
+                     mcp=replace(base.mcp, enabled=True),
+                     vision=replace(base.vision, enabled=True, base_url="http://vision.invalid/v1"))
+    application = ServerApplication.from_config(config)
+    try:
+        assert not configured_provider_fakes["vision"].options["api_key"]
+    finally:
+        await application.stop()
