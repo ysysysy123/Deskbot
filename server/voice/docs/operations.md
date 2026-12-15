@@ -74,7 +74,9 @@ curl -fsS http://127.0.0.1:8003/health
 curl -fsS http://127.0.0.1:8003/readyz
 ```
 
-如果只绑定实验网接口，curl 使用对应地址。/health 返回 ok 表示 HTTP 存活，/readyz 返回 ready 表示本地模型和监听初始化完成。--probe 同时检查 HTTP 状态和带认证的 v1 hello，使用保留标识 deskbot-health-probe，短时占用一个连接。allowlist 调试时要包含该标识。三项都不发起真实对话。
+如果只绑定实验网接口，curl 使用对应地址。/health 返回 ok 表示 HTTP 存活，/readyz 返回 ready 表示本地模型和监听初始化完成。--probe 同时检查 HTTP 状态和 v1 hello，使用保留标识 deskbot-health-probe。allowlist 调试时要包含该标识。三项都不发起真实对话。
+
+使用 bearer 时，探针先确认匿名握手被服务端以 1008 拒绝，再带凭据验证握手。配置要求 OTA 不发凭据时，探针还会读取设备发现响应，检查 websocket 中没有 token 字段。若自检通过而探针报告 FAIL voice 或 FAIL ota，先核对当前监听进程是否仍在使用旧配置，再查对应接口。不要记录发现响应正文。探针只连接配置中的后端监听地址，设备到代理的链路另验。
 
 可选 [systemd 模板](../deploy/deskbot-voice.service.example) 使用前按实际账号、环境和工作目录调整。它在启动前执行发布检查，应用自行读取 .env。由管理员核对后安装，避免与桌面启动器同时接管。前台用 Ctrl+C 正常退出，服务管理器发 SIGTERM。异常连续重启会触发启动限制，先查失败原因。
 

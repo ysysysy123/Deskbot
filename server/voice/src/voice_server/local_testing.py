@@ -35,10 +35,16 @@ async def probe_voice(config: AppConfig) -> dict[str, object]:
     """Check application-level acceptance. A rejected device can still upgrade to WS."""
     url = f"ws://{_local_host(config.server.host)}:{config.server.ws_port}/xiaozhi/v1/"
     headers = {"Device-Id": "deskbot-health-probe", "Client-Id": "deskbot-local-test"}
-    if config.auth.mode == "bearer":
-        headers["Authorization"] = f"Bearer {config.auth.token}"
     try:
         async with ClientSession(timeout=ClientTimeout(total=3)) as client:
+            if config.auth.mode == "bearer":
+                # A stale process with auth disabled would accept the positive check too.
+                async with client.ws_connect(url, headers=headers, max_msg_size=65536) as anonymous:
+                    await anonymous.send_json(HELLO)
+                    rejection = await anonymous.receive(timeout=3)
+                    if rejection.type != WSMsgType.CLOSE or rejection.data != 1008:
+                        return {"ok": False, "detail": "未确认语音服务拒绝匿名连接，请检查运行中的鉴权配置"}
+                headers["Authorization"] = f"Bearer {config.auth.token}"
             async with client.ws_connect(url, headers=headers, max_msg_size=65536) as ws:
                 await ws.send_json(HELLO)
                 message = await ws.receive(timeout=3)
@@ -53,7 +59,7 @@ async def probe_voice(config: AppConfig) -> dict[str, object]:
     return {"ok": False, "detail": "语音握手未通过，请检查设备认证、连接上限和音频配置"}
 
 
-async def probe_ota(ota_url: str) -> dict[str, object]:
+async def probe_ota(ota_url: str, *, require_private_token: bool = False) -> dict[str, object]:
     try:
         async with ClientSession(timeout=ClientTimeout(total=2)) as client:
             async with client.get(ota_url + "/health") as response:
@@ -61,14 +67,22 @@ async def probe_ota(ota_url: str) -> dict[str, object]:
             async with client.get(ota_url + "/readyz") as response:
                 ready = response.status == 200 and (await response.json()).get("status") == "ready"
                 ok = ok and ready
-                detail = "OTA 已就绪" if ok else "OTA 进程存在但尚未就绪"
-                return {"ok": ok, "detail": detail}
+            if not ok:
+                return {"ok": False, "detail": "OTA 进程存在但尚未就绪"}
+            if require_private_token:
+                async with client.get(ota_url + "/xiaozhi/ota/", allow_redirects=False) as response:
+                    websocket = (await response.json()).get("websocket")
+                    if response.status != 200 or not isinstance(websocket, dict) or "token" in websocket:
+                        return {"ok": False, "detail": "请检查 OTA 配置是否返回设备凭据"}
+            return {"ok": True, "detail": "OTA 已就绪"}
     except Exception:
         return {"ok": False, "detail": "OTA 服务未启动或不可达"}
 
+
 async def probe_service(config: AppConfig) -> dict[str, bool]:
     ota_url = f"http://{_local_host(config.server.ota_host)}:{config.server.ota_port}"
-    voice, ota = await asyncio.gather(probe_voice(config), probe_ota(ota_url))
+    private = config.auth.mode == "bearer" and not config.auth.ota_include_token
+    voice, ota = await asyncio.gather(probe_voice(config), probe_ota(ota_url, require_private_token=private))
     return {"voice": bool(voice["ok"]), "ota": bool(ota["ok"])}
 
 

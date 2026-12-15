@@ -10,7 +10,7 @@ from aiohttp import web
 
 from tests.fakes import FakeASR, FakeLLM, FakeMemory, FakeTTS, FakeVAD
 from voice_server.audio.opus import OpusCodec
-from voice_server.auth import BearerTokenAuthenticator
+from voice_server.auth import build_authenticator
 from voice_server.config import AppConfig
 from voice_server.local_testing import BrowserCodec, create_local_test_app
 from voice_server.ota import create_ota_app
@@ -30,19 +30,19 @@ class LevelVAD:
 
 
 @asynccontextmanager
-async def voice_peer(port, *, tts=None, asr=None, llm=None, config=None):
+async def voice_peer(port, *, tts=None, asr=None, llm=None, config=None, auth_mode="bearer"):
     base = config or AppConfig()
     config = replace(
         base,
         server=replace(base.server, host="127.0.0.1", ws_port=port),
-        auth=replace(base.auth, mode="bearer", token="test-device-token"),
+        auth=replace(base.auth, mode=auth_mode, token="test-device-token"),
     )
     asr = asr or FakeASR("麦克风识别文本")
     llm = llm or FakeLLM(["测试回答。"])
     memory = FakeMemory()
     tts = tts or FakeTTS({"测试回答。": [b"\0" * 2880]})
     voice = VoiceWebSocketServer(
-        config=config, authenticator=BearerTokenAuthenticator(config.auth.token),
+        config=config, authenticator=build_authenticator(config.auth),
         asr=asr, llm=llm, tts=tts, memory=memory,
         codec_factory=OpusCodec, vad_factory=FakeVAD,
     )
@@ -450,4 +450,21 @@ async def test_probe_checks_ready_and_authenticated_voice_without_dialogue(aioht
         assert await probe_service(config) == {"voice": True, "ota": True}
         wrong = replace(config, auth=replace(config.auth, token="wrong"))
         assert await probe_service(wrong) == {"voice": False, "ota": True}
+        assert not asr.inputs and not llm.messages
+
+
+@pytest.mark.parametrize("mode, include_token, failed", [
+    ("none", False, "voice"),
+    ("bearer", True, "ota"),
+])
+async def test_probe_detects_stale_access_policy(aiohttp_client, unused_tcp_port, mode, include_token, failed):
+    from voice_server.local_testing import probe_service
+
+    async with voice_peer(unused_tcp_port, auth_mode=mode) as (running, asr, llm, _):
+        ota_config = replace(running, auth=replace(running.auth, ota_include_token=include_token))
+        ota = await aiohttp_client(create_ota_app(ota_config))
+        expected = replace(running, auth=replace(running.auth, mode="bearer"),
+                           server=replace(running.server, ota_host="127.0.0.1", ota_port=ota.server.port))
+        result = await probe_service(expected)
+        assert result[failed] is False
         assert not asr.inputs and not llm.messages
