@@ -571,6 +571,8 @@ async def test_motion_needs_explicit_acknowledgement(text, tool):
     ("刚才你往后走了吗", "self.motion.drive"),
     ("怎么打开摄像头？", "self.camera.start"),
     ("不要往前走", "self.motion.drive"),
+    ("小智，别停下", "self.motion.stop"),
+    ("停止播放音乐", "self.motion.stop"),
     ("请帮我记录", "self.camera.take_photo"),
 ])
 async def test_model_cannot_override_device_intent(text, tool):
@@ -638,7 +640,10 @@ async def test_drive_timeout_is_unconfirmed_without_replay():
     assert device.calls == ["self.motion.drive"]
 
 
-@pytest.mark.parametrize("text", ["停下，不要拍照", "先停下再拍照", "停下，然后前进", "马上停！"])
+@pytest.mark.parametrize("text", [
+    "停下，不要拍照", "先停下再拍照", "停下，然后前进", "马上停！",
+    "小智，停下，看看前面有什么", "请停止移动", "小志，马上停下来！",
+])
 async def test_stop_preempts_other_actions(text):
     llm, completions = provider([])
     device = FirmwareMcp(["self.motion.stop", "self.motion.drive", "self.camera.take_photo"],

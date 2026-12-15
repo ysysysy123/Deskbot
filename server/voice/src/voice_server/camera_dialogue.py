@@ -132,18 +132,22 @@ def _tool_summary(result: dict[str, Any], *, device: bool, camera: bool) -> dict
     return summary
 
 
+def _motion_phrase(text: str) -> str:
+    return re.sub(
+        r"^(?:(?:你好|小智|小志|请|帮我|麻烦你|能不能|可以|你)[，,、\s]*)+", "", text.strip(),
+    )
+
+
 def _stop_requested(text: str) -> bool:
     return bool(re.match(
-        r"^(?:请)?(?:先|马上|立即|赶紧)?(?:停下|停止|停住|刹车|停)(?:一下)?"
-        r"(?:[。.!！?？]?$|[，,、]|然后|再)", text.strip(),
+        r"^(?:先|马上|立即|赶紧)?(?:停下来?|停止(?:移动|前进|后退|转向)?|停住|刹车|停)(?:一下)?"
+        r"(?:[。.!！?？]?$|[，,、]|然后|再)", _motion_phrase(text),
     ))
 
 
 def _direct_motion_request(text: str) -> tuple[str, dict[str, int], str] | None:
     """Handle short, unambiguous movement requests without relying on LLM tool choice."""
-    value = re.sub(
-        r"^(?:(?:你好|小智|小志|请|帮我|麻烦你|能不能|可以|你)[，,、\s]*)+", "", text.strip(),
-    )
+    value = _motion_phrase(text)
     duration_pattern = (
         r"(一小步|一点|一下|(?:一|两|二|三|四|五|六|七|八|九|十|\d+)步|"
         r"(?:半|一|两|二|三|四|五|六|七|八|九|十|\d+(?:\.\d+)?)秒)?"
