@@ -231,15 +231,16 @@ class VoiceWebSocketServer:
             )
             session_key = id(session)
             async with self._session_lock:
-                if len(self._active_sessions) >= self.config.server.max_connections:
-                    raise _CloseConnection(1013)
                 existing = [
                     (key, current)
                     for key, current in self._active_sessions.items()
                     if current.device_id == device_id
                 ]
-                keep = max(0, self.config.server.max_sessions_per_device - 1)
-                for old_key, old_session in existing[: max(0, len(existing) - keep)]:
+                # A reconnect can reuse its own slot before the old socket times out.
+                replace_count = max(0, len(existing) + 1 - self.config.server.max_sessions_per_device)
+                if len(self._active_sessions) - replace_count >= self.config.server.max_connections:
+                    raise _CloseConnection(1013)
+                for old_key, old_session in existing[:replace_count]:
                     await old_session.close()
                     old_transport = self._session_transports.get(old_key)
                     if old_transport is not None:
@@ -247,6 +248,7 @@ class VoiceWebSocketServer:
                             await old_transport.close(code=1000)
                         except ConnectionClosed:
                             pass
+                    self._forget_session(old_key)
                 self._active_sessions[session_key] = session
                 self._session_connected_at[session_key] = time.time()
                 self._session_client_types[session_key] = "browser" if local_test_turn_events else "device"
@@ -269,17 +271,20 @@ class VoiceWebSocketServer:
                 pass
         finally:
             if session is not None:
-                self._active_sessions.pop(id(session), None)
-                self._session_connected_at.pop(id(session), None)
-                self._session_mcp.pop(id(session), None)
-                self._session_client_types.pop(id(session), None)
-                self._session_transports.pop(id(session), None)
+                self._forget_session(id(session))
                 try:
                     await session.close()
                 except Exception:
                     _LOGGER.exception("Failed to close voice session")
             if mcp_bridge is not None:
                 await mcp_bridge.close()
+
+    def _forget_session(self, key: int) -> None:
+        self._active_sessions.pop(key, None)
+        self._session_connected_at.pop(key, None)
+        self._session_mcp.pop(key, None)
+        self._session_client_types.pop(key, None)
+        self._session_transports.pop(key, None)
 
     async def close_active_sessions(self) -> None:
         sessions = tuple(self._active_sessions.values())

@@ -325,9 +325,10 @@ async def test_mcp_feature_is_ignored_when_server_mcp_is_disabled():
         await listener.wait_closed()
 
 
-async def test_new_connection_replaces_stale_session_for_same_device():
+@pytest.mark.parametrize("capacity", [1, 8])
+async def test_new_connection_replaces_stale_session_for_same_device(capacity):
     base = AppConfig()
-    config = replace(base, server=replace(base.server, max_sessions_per_device=1))
+    config = replace(base, server=replace(base.server, max_connections=capacity, max_sessions_per_device=1))
     sessions = []
     server = _server(config=config, sessions=sessions)
     listener, url = await _listen(server)
@@ -335,13 +336,17 @@ async def test_new_connection_replaces_stale_session_for_same_device():
         first = await websockets.connect(url, additional_headers={"Device-Id": "same-device"})
         await first.send(HELLO)
         await first.recv()
+        if capacity == 1:
+            assert await _closed(url, headers={"Device-Id": "other-device"}, send=HELLO) == 1013
         second = await websockets.connect(url, additional_headers={"Device-Id": "same-device"})
         await second.send(HELLO)
-        await second.recv()
+        assert json.loads(await second.recv())["type"] == "hello"
         with pytest.raises(websockets.ConnectionClosed):
             await first.recv()
         assert sessions[0].closed is True
         assert server.active_session_count == 1
+        await second.send('{"type":"ping"}')
+        assert json.loads(await second.recv()) == {"type": "pong"}
         await second.close()
     finally:
         listener.close()
