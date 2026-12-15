@@ -49,7 +49,7 @@ python scripts/check_vad_endpoints.py data/sample.wav --json "$OUT/vad.json"
 ```
 
 - --check 仅查包、模型文件、Opus 初始化、所选合成命令或 FFmpeg、配置端口重复与存储访问权限。返回 0 通过，1 有失败项，2 参数或配置错误。端口占用、权重内容、网络连通性另验。
-- smoke_runtime.py 仅使用传入配置的本地模型路径，在临时目录和端口启动独立进程。完成带鉴权的 --check --release、--probe、十轮手动音频和 SIGTERM。对话由回环 HTTP 模拟流提供，命令输出一帧静音。适合复核部署入口，不能用于听感打分。
+- smoke_runtime.py 仅使用传入配置的本地模型路径，在临时目录和端口启动独立进程。通过 --check --release 和 --probe 后，同连接完成十轮手动音频并用 SIGTERM 退出。脚本复用端口和临时 SQLite 启动第二个进程，重新探测并追问一轮。回环对话服务核对请求中的历史顺序和内容，缺失或错序即失败。输出的启动时间从创建子进程前算到探针通过，含每秒一次的启动检查和探针开销。合成命令输出一帧静音，听感另验。
 - --offline 跑真实 Silero、SenseVoice、WebSocket、Opus 和 SQLite，逐帧发送，模拟对话及合成。首包计时从文件末帧发出算起，文件内的尾部静音会缩短剩余端点等待。去掉 --offline 会调用配置的真实服务，须单独授权。
 - 纯代码回归用独立测试环境，安装 requirements-test.txt、系统音频库和 Node 22。先运行 python -m pytest -q 和 node --test tests/browser/local_test.test.cjs，再运行 DESKBOT_SOAK_TURNS=250 python -m pytest -q -s tests/integration/test_delivery.py。最后一条使用四路模拟设备，失败即停，成功输出延迟分布。长稳可增大每路轮数。
 

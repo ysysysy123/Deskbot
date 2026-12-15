@@ -9,6 +9,23 @@ from tests.fakes import FakeASR, FakeVAD
 import voice_server.app as app
 
 
+async def test_runtime_stub_rejects_missing_history_after_restart(aiohttp_client, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import smoke_runtime
+
+    client = await aiohttp_client(smoke_runtime.dialogue_stub())
+    messages = [{"role": "system", "content": "test"}, {"role": "user", "content": "first"}]
+
+    async def send():
+        async with client.post("/v1/chat/completions", json={"stream": True, "messages": messages}) as response:
+            return response.status
+
+    assert await send() == 200
+    assert await send() == 400
+    messages.extend([{"role": "assistant", "content": "测试通过。"}, {"role": "user", "content": "next"}])
+    assert await send() == 200
+
+
 @pytest.mark.parametrize("transcript,expected", [("private-utterance", True), ("", False)])
 async def test_offline_voice_report(tmp_path, monkeypatch, transcript, expected):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
