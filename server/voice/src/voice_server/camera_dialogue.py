@@ -310,7 +310,7 @@ class CameraMcpDialogueBackend:
                 if result.get("unconfirmed"):
                     yield "设备未确认停止，请检查设备状态。"
                 elif result.get("success") is True:
-                    yield "设备已停止。"
+                    yield "设备已确认停止指令。"
                 else:
                     reason = result.get("error") or result.get("tool_message") or "设备没有确认停止"
                     yield f"设备停止失败：{reason}"

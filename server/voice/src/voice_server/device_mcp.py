@@ -137,6 +137,9 @@ class DeviceMcpBridge:
         try:
             if not any(tool.get("name") == name for tool in self._tools):
                 raise ValueError("当前设备未提供此工具")
+            if name == "self.motion.stop":
+                # Keep movement blocked through timeouts and cancellation until a positive stop reply.
+                self._motion_needs_stop = True
             dispatched = True
             result = await self.request(
                 "tools/call", {"name": name, "arguments": arguments},

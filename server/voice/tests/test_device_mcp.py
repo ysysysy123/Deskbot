@@ -61,6 +61,7 @@ class MotionDevice(DeviceMcpBridge):
         super().__init__(None, "test", 1)
         self._tools = [{"name": "self.motion.stop"}, {"name": "self.motion.drive"}]
         self.response = response
+        self.stop_response = {"content": [{"type": "text", "text": "false"}]}
         self.calls = []
 
     async def list_tools(self):
@@ -68,11 +69,29 @@ class MotionDevice(DeviceMcpBridge):
 
     async def request(self, method, params=None, *, timeout_s=None, sent=None):
         self.calls.append(params["name"])
-        if params["name"] == "self.motion.stop":
-            return {"content": [{"type": "text", "text": "false"}]}
-        if isinstance(self.response, Exception):
-            raise self.response
-        return self.response
+        response = self.stop_response if params["name"] == "self.motion.stop" else self.response
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+@pytest.mark.parametrize("response", [{"isError": True}, {}, TimeoutError()])
+async def test_explicit_stop_requires_confirmation_before_next_drive(response):
+    success = {"structuredContent": {"success": True}}
+    bridge = MotionDevice(success)
+    bridge.stop_response = response
+    if isinstance(response, TimeoutError):
+        with pytest.raises(TimeoutError):
+            await bridge.call_tool("self.motion.stop", {})
+    else:
+        await bridge.call_tool("self.motion.stop", {})
+    with pytest.raises(ValueError, match="停止"):
+        await bridge.call_tool("self.motion.drive", {"duration_ms": 200})
+    assert bridge.calls == ["self.motion.stop"]
+    bridge.stop_response = success
+    await bridge.call_tool("self.motion.stop", {})
+    await bridge.call_tool("self.motion.drive", {"duration_ms": 200})
+    assert bridge.calls == ["self.motion.stop", "self.motion.stop", "self.motion.drive"]
 
 
 @pytest.mark.parametrize("response", [{}, TimeoutError(), None])

@@ -462,7 +462,7 @@ async def test_firmware_boolean_stop_reports_success_without_browser_or_model():
     llm, completions = provider([])
     device = FirmwareMcp(["self.motion.stop"], {"isError": False, "content": [{"type": "text", "text": "true"}]})
     backend = CameraMcpDialogueBackend(llm, mcp_url="http://unreachable.invalid")
-    assert [part async for part in backend.stream(device_turn("马上停下", device))] == ["设备已停止。"]
+    assert [part async for part in backend.stream(device_turn("马上停下", device))] == ["设备已确认停止指令。"]
     assert device.calls == [("self.motion.stop", {})]
     assert not completions.calls
 
@@ -646,7 +646,7 @@ async def test_stop_preempts_other_actions(text):
     backend = CameraMcpDialogueBackend(llm, mcp_url="http://unused")
     reply = "".join([part async for part in backend.stream(device_turn(text, device))])
     assert device.calls == [("self.motion.stop", {})]
-    assert "已停止" in reply and not completions.calls
+    assert "已确认停止指令" in reply and not completions.calls
 
 
 async def test_repeat_after_stop_does_not_resurrect_old_motion():
