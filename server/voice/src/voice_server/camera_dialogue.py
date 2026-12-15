@@ -77,14 +77,19 @@ def _direct_camera_tool(text: str) -> str | None:
         command = pattern.fullmatch(text)
         if command is not None:
             return "self_camera_start" if command[1] in {"打开", "开启"} else "self_camera_stop"
-    photo_request = re.match(
-        r"^(?:(?:小智|小志|请|帮我|麻烦你|给我|你|现在|可以|能不能|先|用相机|用摄像头|打开摄像头|然后)[，,、\s]*)*"
-        r"(?:拍(?:一张|张|个)?照|拍摄)", text,
+    # An observation verb anywhere in a story isn't a request for a new frame.
+    phrase = re.sub(
+        r"^(?:(?:小智|小志|请|帮我|麻烦你|给我|你|现在|可以|能不能|先|用相机|用摄像头|打开摄像头|然后)[，,、\s]*)+",
+        "", text,
     )
-    observation = re.search(r"看看|看一下|看一眼|看到|看见|观察|识别|描述", text)
+    photo_request = re.fullmatch(
+        r"(?:拍(?:一张|张|个)?照(?:片)?|拍摄(?:像头)?)(?:一下|吧|吗)?"
+        r"(?:[，,、\s]*(?:接着|然后)?(?:看看|识别|描述|告诉我).*)?[。.!！?？]?", phrase,
+    )
+    observation = re.match(r"看看|看一下|看一眼|观察|识别|描述", phrase)
     visible_subject = re.search(r"摄像头|相机|画面|镜头|手[里中]|桌上|面前|眼前|前面", text)
     current_view_question = re.fullmatch(
-        r"(?:(?:你)?(?:现在)?(?:能)?(?:看到|看见)了?(?:什么|啥)(?:东西)?|(?:前面|面前|眼前|桌上|手里)(?:有|是)(?:什么|啥))[。.!！?？]?", text,
+        r"(?:(?:能)?(?:看到|看见)了?(?:什么|啥)(?:东西)?|(?:前面|面前|眼前|桌上|手里)(?:有|是)(?:什么|啥))[。.!！?？]?", phrase,
     )
     if photo_request or current_view_question or (observation and visible_subject):
         return "self_camera_take_photo"
@@ -214,13 +219,18 @@ class CameraMcpDialogueBackend:
         direct_camera = _direct_camera_tool(request.text)
         denied = _discussion_or_denial(request.text)
         camera_requested = direct_camera in {"self_camera_start", "self_camera_take_photo"} or (
-            not denied and bool(re.match(r"^(?:请)?(?:帮我|给我)?(?:用相机|用摄像头)?(?:留个?影|自拍|照相)", request.text))
+            not denied and bool(re.fullmatch(
+                r"(?:请)?(?:帮我|给我)?(?:用相机|用摄像头)?(?:留个?影|自拍|照相)(?:吧|吗)?[。.!！?？]?",
+                request.text.strip(),
+            ))
         )
         motions = re.findall(
             r"前进|后退|[往向][前后左右](?:移动|转|再走)?|左转|右转|前走|移动|转向|(?:再|继续)走", request.text,
         )
         motion_requested = not denied and bool(motions)
-        camera_mentioned = camera_requested or direct_camera or re.search(r"拍照|拍摄|拍张|相机|摄像头|自拍", request.text)
+        camera_mentioned = camera_requested or direct_camera or re.search(
+            r"拍照|拍摄|拍张|相机|摄像头|自拍|照相|留个?影|看看|看一下|看一眼", request.text,
+        )
         if not stop_requested and motion_requested and (camera_mentioned or len(motions) > 1):
             yield "请把多个设备动作分开说，每次执行一个。"
             return

@@ -365,6 +365,9 @@ async def test_explicit_camera_switch_reports_actual_failure(aiohttp_client, too
 
 @pytest.mark.parametrize("text", [
     "打开摄像头看看看到了什么",
+    "你打开摄像头看看有什么。",
+    "小智，帮我看看前面是什么",
+    "请拍张照片，然后告诉我这是什么",
     "打开摄像头然后拍照",
     "拍照",
     "拍摄像头。",
@@ -567,6 +570,10 @@ async def test_motion_needs_explicit_acknowledgement(text, tool):
     ("我没让你拍照", "self.camera.take_photo"),
     ("你为什么要拍照？", "self.camera.take_photo"),
     ("我昨天去拍照了", "self.camera.take_photo"),
+    ("我昨天看到桌上有个杯子", "self.camera.take_photo"),
+    ("你刚才看到我手里拿的是什么？", "self.camera.take_photo"),
+    ("拍照功能怎么用？", "self.camera.take_photo"),
+    ("照相有什么技巧？", "self.camera.take_photo"),
     ("介绍一下前进功能", "self.motion.drive"),
     ("刚才你往后走了吗", "self.motion.drive"),
     ("怎么打开摄像头？", "self.camera.start"),
@@ -588,11 +595,12 @@ async def test_model_cannot_override_device_intent(text, tool):
     assert "失败" in answer
 
 
-async def test_negated_photo_does_not_reach_browser(aiohttp_client):
+@pytest.mark.parametrize("text", ["不要拍照", "我刚才看见前面有个人"])
+async def test_non_request_does_not_reach_browser(aiohttp_client, text):
     url, rpc = await mcp_server(aiohttp_client, [])
     llm, _ = provider([[chunk(name="self_camera_take_photo", arguments="{}", call_id="photo")]])
     backend = CameraMcpDialogueBackend(llm, mcp_url=url)
-    _ = [part async for part in backend.stream(request("不要拍照"))]
+    _ = [part async for part in backend.stream(request(text))]
     assert [call["method"] for call in rpc] == ["tools/list"]
 
 
