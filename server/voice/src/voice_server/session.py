@@ -46,7 +46,7 @@ class _SentSegment:
 class _AudioPacer:
     """Keep a small playback cushion on the device without drifting slower than real time."""
 
-    def __init__(self, interval_s: float, *, prebuffer_packets: int = 5) -> None:
+    def __init__(self, interval_s: float, *, prebuffer_packets: int = 8) -> None:
         self._interval_s = max(0.0, interval_s)
         self._prebuffer = max(0, prebuffer_packets)
         self._sent = 0
