@@ -116,6 +116,7 @@ class ServerApplication:
                 voice=config.tts.voice,
                 rate=config.tts.rate,
                 volume=config.tts.volume,
+                max_retries=config.tts.max_retries,
             )
         music = MusicProvider(
             ffmpeg_path=config.music.ffmpeg_path,

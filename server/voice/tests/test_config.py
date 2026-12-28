@@ -196,3 +196,10 @@ def test_browser_admin_proxy_must_stay_local(tmp_path):
     path.write_text("local_test:\n  host: 0.0.0.0\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="local_test.host"):
         load_config(path, {})
+
+
+def test_tts_max_retries_cannot_be_negative(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("tts:\n  max_retries: -1\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="tts.max_retries"):
+        load_config(path, {})

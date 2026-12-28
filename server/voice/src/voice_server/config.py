@@ -94,6 +94,7 @@ class TtsConfig:
     volume: str = "+0%"
     command: str = ""
     timeout_s: float = 30.0
+    max_retries: int = 3
     error_text: str = "抱歉，服务暂时不可用。"
 
 
@@ -358,6 +359,8 @@ def _validate(config: AppConfig) -> None:
 
     if config.llm.max_retries < 0:
         raise ConfigError("llm.max_retries must not be negative")
+    if config.tts.max_retries < 0:
+        raise ConfigError("tts.max_retries must not be negative")
     if config.dialogue.first_clause_chars < 0:
         raise ConfigError("dialogue.first_clause_chars must not be negative")
     if config.memory.max_messages_per_device < 0:

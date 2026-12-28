@@ -64,6 +64,7 @@ tts:
   # command reads UTF-8 text from stdin and writes raw 24 kHz mono s16le PCM to stdout.
   command: ""
   timeout_s: 30
+  max_retries: 3
   error_text: 抱歉，服务暂时不可用。
 
 dialogue:

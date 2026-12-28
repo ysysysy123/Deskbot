@@ -1,3 +1,7 @@
+def _has_speakable_text(text: str) -> bool:
+    return any(char.isalnum() for char in text)
+
+
 class SentenceBuffer:
     """Accumulates streaming text until terminal sentence boundaries arrive."""
 
@@ -35,7 +39,7 @@ class SentenceBuffer:
                 boundary = max(window.rfind(mark) for mark in "，,；;：: ") + 1
                 boundary = boundary if boundary and boundary >= self._max_chars // 2 else self._max_chars
             sentence = self._tail[:boundary]
-            if sentence.strip():
+            if _has_speakable_text(sentence):
                 sentences.append(sentence)
                 self._emitted = True
             self._tail = self._tail[boundary:]
@@ -43,4 +47,4 @@ class SentenceBuffer:
 
     def flush(self) -> list[str]:
         tail, self._tail = self._tail, ""
-        return [tail] if tail.strip() else []
+        return [tail] if _has_speakable_text(tail) else []

@@ -258,3 +258,110 @@ async def test_edge_tts_yields_pcm_before_remote_stream_ends_and_closes_on_abort
         assert await asyncio.wait_for(anext(stream), 1) == b"pcm!"
         assert not finished
     assert closed.is_set()
+
+
+async def test_edge_tts_retries_pre_audio_no_audio_received_and_succeeds():
+    """Would fail if transient pre-audio NoAudioReceived errors failed the whole turn without retry."""
+    class NoAudioReceived(Exception):
+        pass
+
+    attempts = 0
+
+    class FlakyCommunicator:
+        def __init__(self, attempt):
+            self._attempt = attempt
+
+        async def stream(self):
+            if self._attempt <= 2:
+                raise NoAudioReceived("No audio was received.")
+            yield {"type": "audio", "data": b"mp3-ok"}
+
+    def factory(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        return FlakyCommunicator(attempts)
+
+    transcoder = FakeTranscoder(b"pcm!")
+    provider = EdgeTTSProvider(
+        voice="voice",
+        rate="+0%",
+        volume="+0%",
+        max_retries=2,
+        transcoder=transcoder,
+        communicate_factory=factory,
+    )
+
+    assert [part async for part in provider.synthesize("hello")] == [b"pcm!"]
+    assert attempts == 3
+    assert transcoder.inputs == [b"mp3-ok"]
+
+
+async def test_edge_tts_does_not_retry_after_first_audio_chunk_was_yielded():
+    """Would fail if mid-stream errors triggered a retry and duplicated already-sent audio."""
+    class NoAudioReceived(Exception):
+        pass
+
+    attempts = 0
+
+    class MidStreamFailCommunicator:
+        async def stream(self):
+            yield {"type": "audio", "data": b"mp3-part"}
+            raise NoAudioReceived("dropped mid-stream")
+
+    def factory(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        return MidStreamFailCommunicator()
+
+    provider = EdgeTTSProvider(
+        voice="voice",
+        rate="+0%",
+        volume="+0%",
+        max_retries=3,
+        transcoder=FakeTranscoder(b"pcm!"),
+        communicate_factory=factory,
+    )
+
+    with pytest.raises(NoAudioReceived):
+        _ = [part async for part in provider.synthesize("hello")]
+    assert attempts == 1
+
+
+async def test_edge_tts_propagates_cancellation_without_retrying():
+    """Would fail if barge-in cancellation were caught by the pre-audio retry loop."""
+    attempts = 0
+
+    class CancelledCommunicator:
+        async def stream(self):
+            raise asyncio.CancelledError()
+            yield  # pragma: no cover
+
+    def factory(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        return CancelledCommunicator()
+
+    provider = EdgeTTSProvider(
+        voice="voice",
+        rate="+0%",
+        volume="+0%",
+        max_retries=3,
+        transcoder=FakeTranscoder(b"pcm!"),
+        communicate_factory=factory,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await anext(provider.synthesize("hello"))
+    assert attempts == 1
+
+
+def test_edge_tts_rejects_negative_max_retries():
+    with pytest.raises(ValueError, match="max_retries"):
+        EdgeTTSProvider(
+            voice="voice",
+            rate="+0%",
+            volume="+0%",
+            max_retries=-1,
+            transcoder=FakeTranscoder(b""),
+            communicate_factory=lambda **_kwargs: FakeCommunicator([]),
+        )
