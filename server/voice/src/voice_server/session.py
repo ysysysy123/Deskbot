@@ -44,11 +44,22 @@ class _SentSegment:
 
 
 class _AudioPacer:
-    """Keep a small playback cushion on the device without drifting slower than real time."""
+    """Ramp up gently to stay inside ESP32's 3-slot Wi-Fi RX window, then pace at exact frame deadlines."""
 
-    def __init__(self, interval_s: float, *, prebuffer_packets: int = 8) -> None:
+    def __init__(
+        self,
+        interval_s: float,
+        *,
+        prebuffer_packets: int = 6,
+        prebuffer_interval_s: float | None = None,
+    ) -> None:
         self._interval_s = max(0.0, interval_s)
         self._prebuffer = max(0, prebuffer_packets)
+        self._prebuffer_interval_s = (
+            max(0.0, prebuffer_interval_s)
+            if prebuffer_interval_s is not None
+            else self._interval_s * 0.4
+        )
         self._sent = 0
         self._next_send_at: float | None = None
 
@@ -57,16 +68,15 @@ class _AudioPacer:
             return
         now = time.monotonic()
         self._sent += 1
-        if self._sent <= self._prebuffer:
+        step = self._prebuffer_interval_s if self._sent <= self._prebuffer else self._interval_s
+        if self._next_send_at is None:
             self._next_send_at = now
-            return
-        assert self._next_send_at is not None
-        # Re-anchor after an upstream stall so we refill smoothly without bursting backlog.
-        if now - self._next_send_at > self._interval_s * self._prebuffer:
+        elif now - self._next_send_at > self._interval_s * max(1, self._prebuffer):
+            # Re-anchor after an upstream stall and refill gently without bursting.
             self._sent = 1
+            step = self._prebuffer_interval_s if self._prebuffer > 0 else self._interval_s
             self._next_send_at = now
-            return
-        self._next_send_at += self._interval_s
+        self._next_send_at += step
         delay = self._next_send_at - now
         if delay > 0:
             await asyncio.sleep(delay)
@@ -570,38 +580,73 @@ class VoiceSession:
             await asyncio.gather(producer, return_exceptions=True)
 
     async def _response_audio(self, request: TurnRequest, chunks: list[str], generation: int, *, direct_text: str | None = None):
-        # Synthesize ahead of paced playback, including across sentence boundaries.
-        # At most ~6 seconds of 24 kHz PCM are queued; only one TTS request runs at a time.
-        queue: asyncio.Queue[str | bytes | Exception | None] = asyncio.Queue(100)
+        # Synthesize up to two sentences in parallel while yielding audio strictly in order,
+        # preventing multi-second inter-sentence pauses on short replies or Edge TTS retries.
+        max_parallel = min(2, max(1, self._sentence_queue_size))
+        pending: asyncio.Queue[tuple[str, asyncio.Queue[bytes | Exception | None]] | Exception | None] = (
+            asyncio.Queue(max_parallel)
+        )
+        synth_tasks: set[asyncio.Task[None]] = set()
+        semaphore = asyncio.Semaphore(max_parallel)
+
+        async def synth_one(sentence: str, out: asyncio.Queue[bytes | Exception | None]) -> None:
+            try:
+                if not self._is_current(generation):
+                    return
+                if request.diagnostics is not None:
+                    request.diagnostics.setdefault("first_tts_request_ms", self._turn_elapsed_ms())
+                    request.diagnostics["tts_requests"] = request.diagnostics.get("tts_requests", 0) + 1
+                async with aclosing(self._tts.synthesize(sentence).__aiter__()) as audio:
+                    while self._is_current(generation):
+                        try:
+                            pcm = await wait_for(anext(audio), self._tts_timeout_s)
+                        except StopAsyncIteration:
+                            break
+                        if pcm and request.diagnostics is not None:
+                            request.diagnostics.setdefault("first_pcm_ms", self._turn_elapsed_ms())
+                            request.diagnostics["pcm_bytes"] = request.diagnostics.get("pcm_bytes", 0) + len(pcm)
+                        for offset in range(0, len(pcm), 2880):
+                            await out.put(pcm[offset:offset + 2880])
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                await out.put(error)
+            else:
+                await out.put(None)
+            finally:
+                semaphore.release()
 
         async def produce() -> None:
             try:
                 async with aclosing(self._response_sentences(request, chunks, generation, direct_text=direct_text)) as sentences:
-                    async for sentence in sentences:
-                        await queue.put(sentence)
-                        if request.diagnostics is not None:
-                            request.diagnostics.setdefault("first_tts_request_ms", self._turn_elapsed_ms())
-                            request.diagnostics["tts_requests"] = request.diagnostics.get("tts_requests", 0) + 1
-                        async with aclosing(self._tts.synthesize(sentence).__aiter__()) as audio:
-                            while self._is_current(generation):
-                                try:
-                                    pcm = await wait_for(anext(audio), self._tts_timeout_s)
-                                except StopAsyncIteration:
-                                    break
-                                if pcm and request.diagnostics is not None:
-                                    request.diagnostics.setdefault("first_pcm_ms", self._turn_elapsed_ms())
-                                    request.diagnostics["pcm_bytes"] = request.diagnostics.get("pcm_bytes", 0) + len(pcm)
-                                for offset in range(0, len(pcm), 2880):
-                                    await queue.put(pcm[offset:offset + 2880])
-                        await queue.put(None)  # End of this sentence's audio.
+                    iterator = sentences.__aiter__()
+                    while True:
+                        await semaphore.acquire()
+                        try:
+                            sentence = await anext(iterator)
+                        except StopAsyncIteration:
+                            semaphore.release()
+                            break
+                        except BaseException:
+                            semaphore.release()
+                            raise
+                        try:
+                            out: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(100)
+                            task = asyncio.create_task(synth_one(sentence, out))
+                            synth_tasks.add(task)
+                            task.add_done_callback(synth_tasks.discard)
+                        except BaseException:
+                            semaphore.release()
+                            raise
+                        await pending.put((sentence, out))
             except Exception as error:
-                await queue.put(error)
+                await pending.put(error)
             else:
-                await queue.put(None)  # End of the response.
+                await pending.put(None)
 
-        async def sentence_audio():
+        async def sentence_audio(out: asyncio.Queue[bytes | Exception | None]):
             while True:
-                item = await queue.get()
+                item = await out.get()
                 if item is None:
                     return
                 if isinstance(item, Exception):
@@ -611,16 +656,19 @@ class VoiceSession:
         producer = asyncio.create_task(produce())
         try:
             while True:
-                sentence = await queue.get()
-                if sentence is None:
+                item = await pending.get()
+                if item is None:
                     return
-                if isinstance(sentence, Exception):
-                    raise sentence
-                async with aclosing(sentence_audio()) as audio:
+                if isinstance(item, Exception):
+                    raise item
+                sentence, out = item
+                async with aclosing(sentence_audio(out)) as audio:
                     yield sentence, audio
         finally:
             producer.cancel()
-            await asyncio.gather(producer, return_exceptions=True)
+            for task in tuple(synth_tasks):
+                task.cancel()
+            await asyncio.gather(producer, *tuple(synth_tasks), return_exceptions=True)
 
     async def _speak_sentence(self, sentence: str, started: bool, generation: int, *, display: bool, audio=None,
                               sent_segments: list[_SentSegment] | None = None,

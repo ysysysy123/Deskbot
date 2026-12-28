@@ -227,7 +227,7 @@ async def test_paced_audio_prebuffers_initial_packets_and_avoids_cumulative_drif
     monkeypatch.setattr(session_module.asyncio, "sleep", fake_sleep)
 
     transport = SlowSendTransport()
-    codec = FakeCodec(decoded=b"pcm", encoded={b"pcm": [b"p"] * 11})
+    codec = FakeCodec(decoded=b"pcm", encoded={b"pcm": [b"p"] * 9})
     session = make_session(
         asr=FakeASR("你好"),
         llm=FakeLLM(["好的。"]),
@@ -241,8 +241,10 @@ async def test_paced_audio_prebuffers_initial_packets_and_avoids_cumulative_drif
     await session.handle_message(ListenMessage("stop", "manual", None))
     await session.wait_until_idle()
 
-    # First 8 packets (480 ms) prebuffer immediately (0 sleeps); remaining 3 packets pace to
-    # exact 60 ms deadlines, subtracting the 10 ms per-packet send overhead (~0.05 s each).
-    assert len(sleeps) == 3
-    assert all(0.045 <= delay <= 0.055 for delay in sleeps)
+    # First 6 packets ramp up gently at 24 ms deadlines (24 ms on packet 1, then ~14 ms
+    # after subtracting 10 ms send overhead); packets 7..9 pace at 60 ms (~50 ms sleep).
+    assert len(sleeps) == 9
+    assert sleeps[0] == 0.024
+    assert all(0.01 <= delay <= 0.02 for delay in sleeps[1:6])
+    assert all(0.045 <= delay <= 0.055 for delay in sleeps[6:])
     await session.close()
