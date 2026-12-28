@@ -488,6 +488,10 @@ function handleEvent(message) {
     connectionStatus("已连接", "connected");
     log("连接", "设备协议握手完成，可开始测试");
     updateControls();
+  } else if (message.type === "test.eyes") {
+    const status = message.confirmed ? "双目板已确认" : "未收到双目板回执，请检查主板 USB 串口和接线";
+    log("双目", status);
+    if (!message.confirmed) showMessage("system", status);
   } else if (message.type === "test.error") {
     log("错误", message.message || "测试连接出错");
     showMessage("system", message.message || "测试连接出错");

@@ -15,6 +15,8 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
 from voice_server.config import AppConfig, _is_loopback
 from voice_server.compat import wait_for
 from voice_server.camera_mcp import CameraMCPBridge
+from voice_server.expressions import browser_action
+from voice_server.local_eyes import send_eye_command
 from voice_server.protocol.messages import AbortMessage, ListenMessage, parse_client_message
 from voice_server.providers.silero import SileroVADProvider
 
@@ -146,6 +148,7 @@ def create_local_test_app(
     connections: set[web.WebSocketResponse] = set()
     camera_connections: set[web.WebSocketResponse] = set()
     camera_mcp = CameraMCPBridge()
+    eye_lock = asyncio.Lock()
 
     async def index(request: web.Request) -> web.FileResponse:
         return web.FileResponse(assets / "index.html")
@@ -531,6 +534,20 @@ def create_local_test_app(
                             elif message.type == WSMsgType.ERROR:
                                 break
 
+                    async def show_eyes(action: str):
+                        try:
+                            async with eye_lock:
+                                confirmed = await asyncio.to_thread(
+                                    send_eye_command, config.local_test.dualeye_port, action,
+                                )
+                        except (ImportError, OSError, ValueError):
+                            confirmed = False
+                        if not browser.closed:
+                            try:
+                                await browser.send_json({"type": "test.eyes", "action": action, "confirmed": confirmed})
+                            except ConnectionError:
+                                pass
+
                     async def from_voice():
                         nonlocal reply_ready
                         async for message in upstream:
@@ -546,6 +563,16 @@ def create_local_test_app(
                                 event = message.json()
                                 if event.get("type") == "pong":
                                     continue
+                                emotion = event.get("emotion")
+                                if (config.local_test.dualeye_port and event.get("type") == "llm"
+                                        and isinstance(emotion, str) and (action := browser_action(emotion))):
+                                    # Keep PCM forwarding independent of the USB acknowledgement.
+                                    if not eye_tasks:
+                                        task = asyncio.create_task(show_eyes(action))
+                                        eye_tasks.add(task)
+                                        task.add_done_callback(eye_tasks.discard)
+                                    else:
+                                        await browser.send_json({"type": "test.eyes", "action": action, "confirmed": False})
                                 if event.get("type") == "session" and event.get("state") == "idle":
                                     if continuous and awaiting_reply:
                                         reply_ready = True
@@ -561,12 +588,14 @@ def create_local_test_app(
                             if hello.get("features", {}).get("local_test_turn_events"):
                                 await upstream.send_json({"type": "ping"})
 
+                    eye_tasks: set[asyncio.Task] = set()
                     tasks = [asyncio.create_task(to_voice()), asyncio.create_task(from_voice()), asyncio.create_task(keepalive())]
                     try:
                         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                         for task in done:
                             task.result()
                     finally:
+                        tasks.extend(eye_tasks)
                         for task in tasks:
                             task.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)

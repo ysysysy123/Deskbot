@@ -96,6 +96,8 @@ memory:
 local_test:
   host: 127.0.0.1
   port: 8006
+  # Optional ESP32-S3 USB Serial/JTAG port for physical eyes in browser tests.
+  dualeye_port: ""
 
 mcp:
   enabled: false

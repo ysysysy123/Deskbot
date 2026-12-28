@@ -96,6 +96,30 @@ async def send_continuous_utterance(ws, *, speech_chunks=1, silence_chunks=6):
         await ws.send_bytes(b"\0" * 1920)
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_local_eyes_use_explicit_port_and_report_board_ack(
+    aiohttp_client, unused_tcp_port, monkeypatch, confirmed,
+):
+    calls = []
+
+    def send(port, action):
+        calls.append((port, action))
+        return confirmed
+
+    monkeypatch.setattr("voice_server.local_testing.send_eye_command", send)
+    tts = FakeTTS({"看我的眼睛。": [b"\0" * 2880]})
+    async with voice_peer(unused_tcp_port, tts=tts) as (config, _, llm, _):
+        config = replace(config, local_test=replace(config.local_test, dualeye_port="mock"))
+        client = await aiohttp_client(create_local_test_app(config))
+        ws = await connect(client)
+        await ws.send_json({"type": "listen", "state": "detect", "text": "你好，眨一下眼睛。"})
+        events = await read_until(ws, lambda event: event["type"] == "test.eyes")
+        assert events[-1] == {"type": "test.eyes", "action": "eye_blink", "confirmed": confirmed}
+        assert calls == [("mock", "eye_blink")]
+        assert not llm.messages
+        await ws.close()
+
+
 async def test_browser_text_and_mic_reach_real_voice_protocol(aiohttp_client, unused_tcp_port):
     async with voice_peer(unused_tcp_port) as (config, asr, llm, memory):
         client = await aiohttp_client(create_local_test_app(config, vad_factory=LevelVAD))

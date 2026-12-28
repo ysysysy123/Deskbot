@@ -11,6 +11,7 @@ from typing import Any
 
 from voice_server.audio.sentences import SentenceBuffer
 from voice_server.compat import wait_for
+from voice_server.expressions import eye_command, reply_emotion
 from voice_server.dialogue import DEFAULT_SYSTEM_PROMPT, DialogueBackend, LLMDialogueBackend, TurnRequest
 from voice_server.protocol.messages import AbortMessage, ListenMessage, make_llm, make_stt, make_tts
 from voice_server.protocol.state import SessionState, SessionStateMachine
@@ -337,12 +338,19 @@ class VoiceSession:
                 metrics,
             )
             stage = "dialogue"
-            async with aclosing(self._response_audio(request, assistant_chunks, generation, direct_text=memory_reply)) as responses:
+            expression = eye_command(text) if memory_reply is None else None
+            direct_reply = memory_reply
+            if expression:
+                # Dispatch before synthesis, including when the model or TTS is unavailable.
+                if not await self._send_json(generation, make_llm(self.session_id, "👀", expression)):
+                    return
+                direct_reply = "看我的眼睛。"
+            async with aclosing(self._response_audio(request, assistant_chunks, generation, direct_text=direct_reply)) as responses:
                 async for sentence, audio in responses:
                     stage = "tts"
                     tts_started_at = time.monotonic()
                     try:
-                        tts_started = await self._speak_sentence(sentence, tts_started, generation, display=True, audio=audio,
+                        tts_started = await self._speak_sentence(sentence, tts_started, generation, display=not expression, audio=audio,
                                                                  sent_segments=sent_segments)
                     except Exception:
                         tts_failed = True
@@ -591,7 +599,7 @@ class VoiceSession:
         if not started:
             if self.state is not SessionState.SPEAKING:
                 self._state_machine.transition(SessionState.SPEAKING)
-            if display and not await self._send_json(generation, make_llm(self.session_id, "\U0001f642", "happy")):
+            if display and not await self._send_json(generation, make_llm(self.session_id, *reply_emotion(sentence))):
                 return started
             self._tts_started = True
             if not await self._send_json(generation, make_tts(self.session_id, "start")):

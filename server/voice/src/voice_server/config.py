@@ -132,6 +132,7 @@ class MemoryConfig:
 class LocalTestConfig:
     host: str = "127.0.0.1"
     port: int = 8006
+    dualeye_port: str = ""
 
 
 @dataclass(frozen=True)
