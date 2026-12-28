@@ -227,7 +227,7 @@ async def test_paced_audio_prebuffers_initial_packets_and_avoids_cumulative_drif
     monkeypatch.setattr(session_module.asyncio, "sleep", fake_sleep)
 
     transport = SlowSendTransport()
-    codec = FakeCodec(decoded=b"pcm", encoded={b"pcm": [b"p"] * 9})
+    codec = FakeCodec(decoded=b"pcm", encoded={b"pcm": [b"p"] * 15})
     session = make_session(
         asr=FakeASR("你好"),
         llm=FakeLLM(["好的。"]),
@@ -241,12 +241,12 @@ async def test_paced_audio_prebuffers_initial_packets_and_avoids_cumulative_drif
     await session.handle_message(ListenMessage("stop", "manual", None))
     await session.wait_until_idle()
 
-    # First 6 packets ramp up conservatively at 40 ms deadlines (keeping <=3 packets in flight
-    # for ESP32's RX_BA_WIN=3 while building 120 ms cushion); packets 7..9 pace at 60 ms.
-    assert len(sleeps) == 9
-    assert sleeps[0] == 0.04
-    assert all(0.028 <= delay <= 0.032 for delay in sleeps[1:6])
-    assert all(0.045 <= delay <= 0.055 for delay in sleeps[6:])
+    # First 12 packets ramp up gently at 20 ms deadlines (building a 480 ms cushion above
+    # Wi-Fi TCP RTO); packets 13..15 pace at 60 ms.
+    assert len(sleeps) == 15
+    assert sleeps[0] == 0.02
+    assert all(0.008 <= delay <= 0.012 for delay in sleeps[1:12])
+    assert all(0.045 <= delay <= 0.055 for delay in sleeps[12:])
     await session.close()
 
 
@@ -270,16 +270,16 @@ async def test_paced_audio_refills_gently_after_upstream_stall_without_bursting(
     monkeypatch.setattr(session_module.asyncio, "sleep", fake_sleep)
 
     pacer = _AudioPacer(0.06)
-    for _ in range(7):
+    for _ in range(13):
         await pacer.pace_after_send()
-    assert sleeps[:6] == [0.04] * 6
-    assert sleeps[6] == 0.06
+    assert sleeps[:12] == [0.02] * 12
+    assert sleeps[12] == 0.06
 
-    # Simulate a 240 ms upstream TTS pause (refills conservatively up to 6 packets at 40 ms).
+    # Simulate a 240 ms upstream TTS pause (4 frames of cushion consumed, 6 ramp packets to refill).
     now += 0.24
     sleeps.clear()
     for _ in range(8):
         await pacer.pace_after_send()
 
-    assert sleeps[:6] == [0.04] * 6
+    assert sleeps[:6] == [0.02] * 6
     assert sleeps[6:] == [0.06, 0.06]

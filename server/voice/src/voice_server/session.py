@@ -50,7 +50,7 @@ class _AudioPacer:
         self,
         interval_s: float,
         *,
-        prebuffer_packets: int = 6,
+        prebuffer_packets: int = 12,
         prebuffer_interval_s: float | None = None,
     ) -> None:
         self._interval_s = max(0.0, interval_s)
@@ -58,7 +58,7 @@ class _AudioPacer:
         self._prebuffer_interval_s = (
             max(0.0, prebuffer_interval_s)
             if prebuffer_interval_s is not None
-            else self._interval_s * 2.0 / 3.0
+            else self._interval_s / 3.0
         )
         self._sent = 0
         self._next_send_at: float | None = None

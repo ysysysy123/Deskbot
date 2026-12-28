@@ -53,14 +53,3 @@ def test_invalid_input_packet_raises_audio_codec_error():
     """Would fail if native Opus decode errors leaked through the audio boundary."""
     with pytest.raises(AudioCodecError):
         OpusCodec().decode_input(b"not an opus packet")
-
-
-def test_output_encoder_uses_balanced_audio_profile():
-    """Would fail if output encoder kept default 48 kbps / complexity=9 or over-compressed VOIP."""
-    codec = OpusCodec()
-
-    assert codec._output_encoder.bitrate == 24000
-    assert codec._output_encoder.complexity == 5
-    packets = codec.encode_output(pcm_sine(24000, 1440))
-    assert len(packets) == 1
-    assert len(packets[0]) <= 200
