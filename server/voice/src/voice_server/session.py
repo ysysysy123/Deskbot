@@ -43,6 +43,35 @@ class _SentSegment:
     complete: bool = False
 
 
+class _AudioPacer:
+    """Keep a small playback cushion on the device without drifting slower than real time."""
+
+    def __init__(self, interval_s: float, *, prebuffer_packets: int = 5) -> None:
+        self._interval_s = max(0.0, interval_s)
+        self._prebuffer = max(0, prebuffer_packets)
+        self._sent = 0
+        self._next_send_at: float | None = None
+
+    async def pace_after_send(self) -> None:
+        if not self._interval_s:
+            return
+        now = time.monotonic()
+        self._sent += 1
+        if self._sent <= self._prebuffer:
+            self._next_send_at = now
+            return
+        assert self._next_send_at is not None
+        # Re-anchor after an upstream stall so we refill smoothly without bursting backlog.
+        if now - self._next_send_at > self._interval_s * self._prebuffer:
+            self._sent = 1
+            self._next_send_at = now
+            return
+        self._next_send_at += self._interval_s
+        delay = self._next_send_at - now
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+
 def extract_music_query(text: str) -> str | None:
     """Return a song title when the utterance is an explicit play request."""
     cleaned = re.sub(r"[，。！？、,.!?；;：:]+$", "", text.strip())
@@ -345,13 +374,14 @@ class VoiceSession:
                 if not await self._send_json(generation, make_llm(self.session_id, "👀", expression)):
                     return
                 direct_reply = "看我的眼睛。"
+            pacer = _AudioPacer(self._audio_packet_interval_s)
             async with aclosing(self._response_audio(request, assistant_chunks, generation, direct_text=direct_reply)) as responses:
                 async for sentence, audio in responses:
                     stage = "tts"
                     tts_started_at = time.monotonic()
                     try:
                         tts_started = await self._speak_sentence(sentence, tts_started, generation, display=not expression, audio=audio,
-                                                                 sent_segments=sent_segments)
+                                                                 sent_segments=sent_segments, pacer=pacer)
                     except Exception:
                         tts_failed = True
                         raise
@@ -593,7 +623,8 @@ class VoiceSession:
             await asyncio.gather(producer, return_exceptions=True)
 
     async def _speak_sentence(self, sentence: str, started: bool, generation: int, *, display: bool, audio=None,
-                              sent_segments: list[_SentSegment] | None = None) -> bool:
+                              sent_segments: list[_SentSegment] | None = None,
+                              pacer: _AudioPacer | None = None) -> bool:
         if not self._is_current(generation):
             return started
         if not started:
@@ -611,6 +642,7 @@ class VoiceSession:
         segment = _SentSegment(sentence)
         if sent_segments is not None:
             sent_segments.append(segment)
+        active_pacer = pacer if pacer is not None else _AudioPacer(self._audio_packet_interval_s)
         source = audio if audio is not None else self._tts.synthesize(sentence).__aiter__()
         async with aclosing(source) as iterator:
             while True:
@@ -629,8 +661,7 @@ class VoiceSession:
                         self.last_turn["audio_packets"] = self.last_turn.get("audio_packets", 0) + 1
                         self.last_turn["audio_bytes"] = self.last_turn.get("audio_bytes", 0) + len(packet)
                         self.last_turn["output_audio_ms"] = self.last_turn["audio_packets"] * 60
-                    if self._audio_packet_interval_s:
-                        await asyncio.sleep(self._audio_packet_interval_s)
+                    await active_pacer.pace_after_send()
         if sent_packets == 0:
             raise RuntimeError("TTS produced no audio packets")
         segment.complete = True
@@ -652,6 +683,7 @@ class VoiceSession:
             return
 
         sent_packets = 0
+        pacer = _AudioPacer(self._audio_packet_interval_s)
         async for pcm in self._music.stream_pcm(track):
             if not self._is_current(generation):
                 return
@@ -659,8 +691,7 @@ class VoiceSession:
                 if not await self._send_bytes(generation, packet):
                     return
                 sent_packets += 1
-                if self._audio_packet_interval_s:
-                    await asyncio.sleep(self._audio_packet_interval_s)
+                await pacer.pace_after_send()
         if sent_packets == 0:
             raise RuntimeError("Music provider produced no audio")
         if await self._send_json(generation, make_tts(self.session_id, "stop")):

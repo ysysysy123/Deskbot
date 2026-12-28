@@ -200,3 +200,49 @@ async def test_unintelligible_audio_is_not_a_successful_turn(text):
     assert session.last_turn["status"] == "no_input"
     assert not transport.events
     await session.close()
+
+
+async def test_paced_audio_prebuffers_initial_packets_and_avoids_cumulative_drift(monkeypatch):
+    """Would fail if every packet slept the full interval after send with zero prebuffer."""
+    import voice_server.session as session_module
+
+    now = 100.0
+    sleeps = []
+
+    def fake_monotonic():
+        return now
+
+    async def fake_sleep(delay):
+        nonlocal now
+        sleeps.append(round(delay, 4))
+        now += delay
+
+    class SlowSendTransport(FakeTransport):
+        async def send_bytes(self, packet: bytes) -> None:
+            nonlocal now
+            now += 0.01  # Simulate 10 ms encode + socket write overhead per packet.
+            await super().send_bytes(packet)
+
+    monkeypatch.setattr(session_module.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(session_module.asyncio, "sleep", fake_sleep)
+
+    transport = SlowSendTransport()
+    codec = FakeCodec(decoded=b"pcm", encoded={b"pcm": [b"p"] * 8})
+    session = make_session(
+        asr=FakeASR("你好"),
+        llm=FakeLLM(["好的。"]),
+        tts=FakeTTS({"好的。": [b"pcm"]}),
+        transport=transport,
+        codec=codec,
+        audio_packet_interval_s=0.06,
+    )
+    await session.handle_message(ListenMessage("start", "manual", None))
+    await session.handle_audio(b"input-opus")
+    await session.handle_message(ListenMessage("stop", "manual", None))
+    await session.wait_until_idle()
+
+    # First 5 packets prebuffer immediately (0 sleeps); remaining 3 packets pace to
+    # exact 60 ms deadlines, subtracting the 10 ms per-packet send overhead (~0.05 s each).
+    assert len(sleeps) == 3
+    assert all(0.045 <= delay <= 0.055 for delay in sleeps)
+    await session.close()

@@ -86,7 +86,10 @@ def _direct_camera_tool(text: str) -> str | None:
         r"(?:拍(?:一张|张|个)?照(?:片)?|拍摄(?:像头)?)(?:一下|吧|吗)?"
         r"(?:[，,、\s]*(?:接着|然后)?(?:看看|识别|描述|告诉我).*)?[。.!！?？]?", phrase,
     )
-    observation = re.match(r"看看|看一下|看一眼|观察|识别|描述", phrase)
+    observation = re.match(
+        r"看看|看一下|看一眼|看(?=(?:前面|面前|眼前|桌上|手里|手中|镜头|画面|相机|摄像头))|观察|识别|描述",
+        phrase,
+    )
     visible_subject = re.search(r"摄像头|相机|画面|镜头|手[里中]|桌上|面前|眼前|前面", text)
     current_view_question = re.fullmatch(
         r"(?:(?:能)?(?:看到|看见)了?(?:什么|啥)(?:东西)?|(?:前面|面前|眼前|桌上|手里)(?:有|是)(?:什么|啥))[。.!！?？]?", phrase,
@@ -229,7 +232,8 @@ class CameraMcpDialogueBackend:
         )
         motion_requested = not denied and bool(motions)
         camera_mentioned = camera_requested or direct_camera or re.search(
-            r"拍照|拍摄|拍张|相机|摄像头|自拍|照相|留个?影|看看|看一下|看一眼", request.text,
+            r"拍照|拍摄|拍张|相机|摄像头|自拍|照相|留个?影|看看|看一下|看一眼|看(?:前面|面前|眼前|桌上|手里|手中)",
+            request.text,
         )
         if not stop_requested and motion_requested and (camera_mentioned or len(motions) > 1):
             yield "请把多个设备动作分开说，每次执行一个。"

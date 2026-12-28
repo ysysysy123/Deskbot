@@ -670,3 +670,39 @@ async def test_repeat_after_stop_does_not_resurrect_old_motion():
     turn.messages[0:0] = [{"role": "user", "content": text} for text in ("前进", "停下")]
     reply = "".join([part async for part in backend.stream(turn)])
     assert "方向" in reply and not device.calls
+
+
+@pytest.mark.parametrize("text", ["看前面有什么？", "帮我看桌上是什么", "看眼前有什么"])
+async def test_single_kan_observation_requests_trigger_device_photo(text):
+    """Would fail if spoken single-'看' observation requests dropped camera access."""
+    llm, completions = provider([])
+    device = FirmwareMcp(
+        ["self.camera.take_photo"],
+        {"content": [{"type": "text", "text": json.dumps({"success": True, "vision_description": "桌上有一个水杯。"}, ensure_ascii=False)}]},
+    )
+    backend = CameraMcpDialogueBackend(llm, mcp_url="http://unused")
+    reply = "".join([part async for part in backend.stream(device_turn(text, device))])
+    assert device.calls == [("self.camera.take_photo", {"question": text})]
+    assert reply == "桌上有一个水杯。" and not completions.calls
+
+
+async def test_vision_provider_rewrites_bare_capture_command_to_description_prompt():
+    """Would fail if bare '拍照。' were sent verbatim to GLM-4V and triggered a capability refusal."""
+    seen = []
+
+    class VisionCompletions:
+        async def create(self, **kwargs):
+            seen.append(kwargs)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="桌上有一个蓝色杯子。"))])
+
+    vision = OpenAICompatibleVisionProvider(
+        base_url="http://unused", model="glm-4v-flash", api_key="", timeout_s=1,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=VisionCompletions())),
+    )
+    assert await vision.describe("PHOTO", "image/jpeg", "拍照。") == "桌上有一个蓝色杯子。"
+    prompt_text = seen[0]["messages"][1]["content"][0]["text"]
+    assert "描述" in prompt_text and prompt_text != "拍照。"
+
+    seen.clear()
+    await vision.describe("PHOTO", "image/jpeg", "卡片是什么颜色？")
+    assert seen[0]["messages"][1]["content"][0]["text"] == "卡片是什么颜色？"
