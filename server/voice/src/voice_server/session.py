@@ -50,7 +50,7 @@ class _AudioPacer:
         self,
         interval_s: float,
         *,
-        prebuffer_packets: int = 6,
+        prebuffer_packets: int = 12,
         prebuffer_interval_s: float | None = None,
     ) -> None:
         self._interval_s = max(0.0, interval_s)
@@ -58,7 +58,7 @@ class _AudioPacer:
         self._prebuffer_interval_s = (
             max(0.0, prebuffer_interval_s)
             if prebuffer_interval_s is not None
-            else self._interval_s * 0.4
+            else self._interval_s / 3.0
         )
         self._sent = 0
         self._next_send_at: float | None = None
@@ -71,10 +71,15 @@ class _AudioPacer:
         step = self._prebuffer_interval_s if self._sent <= self._prebuffer else self._interval_s
         if self._next_send_at is None:
             self._next_send_at = now
-        elif now - self._next_send_at > self._interval_s * max(1, self._prebuffer):
+        elif now - self._next_send_at > self._interval_s * 2:
             # Re-anchor after an upstream stall and refill gently without bursting.
-            self._sent = 1
-            step = self._prebuffer_interval_s if self._prebuffer > 0 else self._interval_s
+            gain_per_packet = self._interval_s - self._prebuffer_interval_s
+            if self._prebuffer > 0 and gain_per_packet > 0:
+                refill = min(self._prebuffer, max(1, round((now - self._next_send_at) / gain_per_packet)))
+                self._sent = self._prebuffer - refill + 1
+                step = self._prebuffer_interval_s
+            else:
+                step = self._interval_s
             self._next_send_at = now
         self._next_send_at += step
         delay = self._next_send_at - now
@@ -133,6 +138,7 @@ class VoiceSession:
         local_test_turn_events: bool = False,
         audio_packet_interval_s: float = 0.0,
         device_mcp: Any | None = None,
+        barge_in_frames: int = 3,
     ) -> None:
         self.device_id = device_id
         self.session_id = session_id
@@ -171,6 +177,11 @@ class VoiceSession:
         self._listen_mode: str | None = None
         self._heard_speech = False
         self._silence_ms = 0.0
+        self._barge_in_frames_required = max(1, barge_in_frames)
+        self._barge_in_pcm = bytearray()
+        self._barge_in_bytes = 0
+        self._barge_in_seconds = 0.0
+        self._barge_in_frames = 0
         self._pipeline_task: asyncio.Task[None] | None = None
         self._tts_started = False
         self._turn_generation = 0
@@ -229,7 +240,12 @@ class VoiceSession:
         )
 
     async def handle_audio(self, packet: bytes) -> None:
-        if self._closed or self.state is not SessionState.LISTENING:
+        if self._closed:
+            return
+        if self.state is SessionState.SPEAKING and self._listen_mode == "realtime":
+            await self._handle_realtime_barge_in(packet)
+            return
+        if self.state is not SessionState.LISTENING:
             return
         generation = self._turn_generation
         if len(packet) > self._max_binary_bytes:
@@ -678,6 +694,8 @@ class VoiceSession:
         if not started:
             if self.state is not SessionState.SPEAKING:
                 self._state_machine.transition(SessionState.SPEAKING)
+                self._reset_vad()
+                self._clear_barge_in()
             if display and not await self._send_json(generation, make_llm(self.session_id, *reply_emotion(sentence))):
                 return started
             self._tts_started = True
@@ -720,6 +738,8 @@ class VoiceSession:
             return
         self._state_machine.transition(SessionState.THINKING)
         self._state_machine.transition(SessionState.SPEAKING)
+        self._reset_vad()
+        self._clear_barge_in()
         if not await self._send_json(generation, make_llm(self.session_id, track.title, "relaxed")):
             return
         if not await self._send_json(generation, make_tts(self.session_id, "start")):
@@ -770,6 +790,67 @@ class VoiceSession:
         except Exception:
             _LOGGER.debug("Unable to stop cancelled device motion: session=%s", self.session_id, exc_info=True)
 
+    async def _handle_realtime_barge_in(self, packet: bytes) -> None:
+        generation = self._turn_generation
+        if len(packet) > self._max_binary_bytes:
+            raise SessionLimitError("audio packet exceeds limit")
+        pcm = self._codec.decode_input(packet)
+        duration = len(pcm) / (16_000 * 2)
+        is_speech = await self._vad.is_speech(pcm, 16_000)
+        if (
+            not self._is_current(generation)
+            or self.state is not SessionState.SPEAKING
+            or self._listen_mode != "realtime"
+        ):
+            self._clear_barge_in()
+            return
+        if not is_speech:
+            self._clear_barge_in()
+            return
+        self._barge_in_pcm.extend(pcm)
+        self._barge_in_bytes += len(packet)
+        self._barge_in_seconds += duration
+        self._barge_in_frames += 1
+        if self._barge_in_frames < self._barge_in_frames_required:
+            return
+        barge_in_pcm = bytes(self._barge_in_pcm)
+        barge_in_bytes = self._barge_in_bytes
+        barge_in_seconds = self._barge_in_seconds
+        self._clear_barge_in()
+        _LOGGER.info("Realtime VAD barge-in detected: session=%s turn=%s", self.session_id, generation)
+        await self.abort()
+        if self._closed or self.state is not SessionState.IDLE:
+            return
+        await self._prepare_turn("realtime")
+        if self._closed or self.state is not SessionState.LISTENING:
+            return
+        self._memory.activity(self.device_id)
+        if barge_in_bytes > self._max_recording_bytes:
+            raise SessionLimitError("recording exceeds byte limit")
+        at_limit = barge_in_seconds >= self._max_recording_seconds
+        if at_limit:
+            max_pcm_bytes = max(0, int(self._max_recording_seconds * 16_000)) * 2
+            barge_in_pcm = barge_in_pcm[:max_pcm_bytes]
+            barge_in_seconds = len(barge_in_pcm) / 32_000
+        self._pcm.extend(barge_in_pcm)
+        self._recording_bytes = barge_in_bytes
+        self._recording_seconds = barge_in_seconds
+        self._heard_speech = True
+        self._silence_ms = 0.0
+        if at_limit:
+            self._start_pipeline()
+
+    def _clear_barge_in(self) -> None:
+        self._barge_in_pcm.clear()
+        self._barge_in_bytes = 0
+        self._barge_in_seconds = 0.0
+        self._barge_in_frames = 0
+
+    def _reset_vad(self) -> None:
+        reset = getattr(self._vad, "reset", None)
+        if callable(reset):
+            reset()
+
     def _clear_recording(self) -> None:
         self._pcm.clear()
         self._pre_roll.clear()
@@ -778,6 +859,7 @@ class VoiceSession:
         self._listen_mode = None
         self._heard_speech = False
         self._silence_ms = 0.0
+        self._clear_barge_in()
 
     def _start_pipeline(self) -> None:
         self._state_machine.transition(SessionState.RECOGNIZING)
