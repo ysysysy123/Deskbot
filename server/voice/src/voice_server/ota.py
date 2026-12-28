@@ -9,12 +9,14 @@ from aiohttp import web
 
 from voice_server.config import AppConfig
 from voice_server.auth import build_authenticator
+from voice_server.device_photo import DevicePhotoCapture, PREVIEW_PREFIX
 
 
 def create_ota_app(
     config: AppConfig,
     *,
     vision=None,
+    capture: DevicePhotoCapture | None = None,
     readiness: Callable[[], Mapping[str, object]] | None = None,
 ) -> web.Application:
     app = web.Application()
@@ -23,7 +25,7 @@ def create_ota_app(
     async def explain_photo(request: web.Request) -> web.Response:
         if not authenticate(request.headers.get("Device-Id", ""), request.headers.get("Authorization")):
             return web.json_response({"success": False, "error": "unauthorized"}, status=401)
-        if vision is None:
+        if vision is None and capture is None:
             return web.json_response({"success": False, "error": "视觉模型未启用，请在启动器选择视觉版。"}, status=503)
         if request.content_type != "multipart/form-data":
             return web.json_response({"success": False, "error": "需要上传 multipart/form-data 照片。"}, status=400)
@@ -47,6 +49,14 @@ def create_ota_app(
             image = fields.get("file")
             if not image:
                 return web.json_response({"success": False, "error": "没有收到照片。"}, status=400)
+            if question.startswith(PREVIEW_PREFIX):
+                if mime_type != "image/jpeg" or not image.startswith(b"\xff\xd8\xff") or not image.endswith(b"\xff\xd9"):
+                    return web.json_response({"success": False, "error": "设备未上传有效 JPEG。"}, status=400)
+                if capture is None or not capture.receive(request.headers.get("Device-Id", ""), question, bytes(image)):
+                    return web.json_response({"success": False, "error": "拍照请求已结束或不匹配。"}, status=409)
+                return web.json_response({"success": True, "photo_captured": True})
+            if vision is None:
+                return web.json_response({"success": False, "error": "视觉模型未启用。"}, status=503)
             description = await vision.describe(base64.b64encode(image).decode("ascii"), mime_type, question)
         except (ValueError, AssertionError):
             return web.json_response({"success": False, "error": "照片上传格式无效。"}, status=400)

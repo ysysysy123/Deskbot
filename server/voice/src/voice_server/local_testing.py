@@ -12,7 +12,7 @@ from urllib.parse import quote, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
 
-from voice_server.config import AppConfig
+from voice_server.config import AppConfig, _is_loopback
 from voice_server.compat import wait_for
 from voice_server.camera_mcp import CameraMCPBridge
 from voice_server.protocol.messages import AbortMessage, ListenMessage, parse_client_message
@@ -166,6 +166,8 @@ def create_local_test_app(
             "readiness": readiness(config),
             "llm_model": config.llm.model,
             "camera_tools_enabled": config.mcp.enabled,
+            "device_photo_enabled": config.mcp.enabled and _is_loopback(config.admin_api.host)
+            and "self.camera.take_photo" in config.mcp.allowed_device_tools,
             "vision_model": config.vision.model if config.vision.enabled else None,
         })
 
@@ -628,11 +630,30 @@ def create_local_test_app(
             return_exceptions=True,
         )
 
+    async def take_device_photo(request: web.Request) -> web.Response:
+        if (not _is_loopback(urlsplit(f"//{request.host}").hostname or "")
+                or request.headers.get("Origin") != f"{request.scheme}://{request.host}"):
+            return web.json_response({"detail": "请从本机测试页拍照。"}, status=403)
+        headers = {"Authorization": f"Bearer {config.admin_api.token}"} if config.admin_api.token else {}
+        session_id = quote(request.match_info["session_id"], safe="")
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=config.vision.timeout_seconds + 15)) as client:
+                async with client.post(f"{admin_url}/api/v1/sessions/{session_id}/photo", json={}, headers=headers) as response:
+                    if response.ok and response.content_type == "image/jpeg":
+                        return web.Response(body=await response.read(), content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+                    return web.json_response(
+                        {"detail": "板载拍照失败，请检查设备连接和摄像头工具状态。"},
+                        status=502 if response.ok else response.status,
+                    )
+        except (OSError, TimeoutError):
+            return web.json_response({"detail": "板载摄像头暂不可用。"}, status=502)
+
     app.router.add_get("/", index)
     app.router.add_get("/api/info", info)
     app.router.add_get("/api/health", health)
     app.router.add_get("/api/devices", devices)
     app.router.add_post("/api/devices/{session_id}/tools", read_device_tool)
+    app.router.add_post("/api/devices/{session_id}/photo", take_device_photo)
     app.router.add_get("/api/history", history)
     app.router.add_get("/ws", bridge)
     app.router.add_get("/camera-mcp", camera_bridge)

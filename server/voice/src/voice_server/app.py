@@ -13,7 +13,8 @@ from aiohttp import web
 from voice_server.admin_api import create_admin_app
 from voice_server.auth import build_authenticator
 from voice_server.camera_dialogue import CameraMcpDialogueBackend
-from voice_server.config import AppConfig
+from voice_server.config import AppConfig, _is_loopback
+from voice_server.device_photo import DevicePhotoCapture
 from voice_server.dialogue import DialogueBackend
 from voice_server.memory.service import MemoryService
 from voice_server.memory.sqlite import SQLiteMemoryProvider
@@ -130,6 +131,10 @@ class ServerApplication:
             idle_delay_s=config.memory.idle_delay_s,
             batch_limit=config.memory.context_limit,
         )
+        photo_capture = DevicePhotoCapture() if (
+            config.mcp.enabled and "self.camera.take_photo" in config.mcp.allowed_device_tools
+            and _is_loopback(config.admin_api.host)
+        ) else None
         websocket_server = VoiceWebSocketServer(
             config=config,
             authenticator=build_authenticator(config.auth),
@@ -146,6 +151,7 @@ class ServerApplication:
             ),
             music=music,
             dialogue_backend=dialogue_backend,
+            photo_capture=photo_capture,
         )
         readiness_state: dict[str, object] = {
             "status": "starting",
@@ -168,7 +174,7 @@ class ServerApplication:
                 max_size=max(config.server.max_text_bytes, config.server.max_binary_bytes),
             ),
             ota_listener_factory=lambda: _start_aiohttp(
-                create_ota_app(config, vision=vision, readiness=lambda: readiness_state),
+                create_ota_app(config, vision=vision, capture=photo_capture, readiness=lambda: readiness_state),
                 config.server.ota_host,
                 config.server.ota_port,
             ),
@@ -178,6 +184,7 @@ class ServerApplication:
                     memory_service,
                     session_status=websocket_server.session_snapshot,
                     device_tool_call=websocket_server.call_device_tool,
+                    device_photo=websocket_server.take_device_photo if photo_capture else None,
                 ),
                 config.admin_api.host,
                 config.admin_api.port,

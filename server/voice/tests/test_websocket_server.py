@@ -4,9 +4,14 @@ from dataclasses import replace
 
 import pytest
 import websockets
+from aiohttp import FormData
 
+from voice_server.admin_api import create_admin_app
 from voice_server.auth import BearerTokenAuthenticator, NoAuthAuthenticator
 from voice_server.config import AppConfig, ServerConfig
+from voice_server.device_photo import DevicePhotoCapture
+from voice_server.local_testing import create_local_test_app
+from voice_server.ota import create_ota_app
 from voice_server.protocol.messages import make_server_hello
 from voice_server.websocket_server import VoiceWebSocketServer
 
@@ -59,7 +64,7 @@ class FakeSession:
         self.closed = True
 
 
-def _server(*, config=None, authenticator=None, sessions=None, codecs=None, vads=None):
+def _server(*, config=None, authenticator=None, sessions=None, codecs=None, vads=None, photo_capture=None):
     sessions = [] if sessions is None else sessions
     codecs = [] if codecs is None else codecs
     vads = [] if vads is None else vads
@@ -75,6 +80,7 @@ def _server(*, config=None, authenticator=None, sessions=None, codecs=None, vads
         memory=object(),
         codec_factory=lambda: codecs.append(object()) or codecs[-1],
         vad_factory=lambda: vads.append(object()) or vads[-1],
+        photo_capture=photo_capture,
         session_factory=lambda **kwargs: sessions.append(FakeSession(**kwargs)) or sessions[-1],
         id_factory=lambda: "session-1",
     )
@@ -84,6 +90,58 @@ async def _listen(server):
     listener = await websockets.serve(server.handle_connection, "127.0.0.1", 0, max_size=None)
     port = listener.sockets[0].getsockname()[1]
     return listener, f"ws://127.0.0.1:{port}/xiaozhi/v1/"
+
+
+async def test_local_preview_calls_board_and_returns_its_jpeg(aiohttp_client):
+    capture = DevicePhotoCapture()
+    server = _server(photo_capture=capture)
+    ota = await aiohttp_client(create_ota_app(server.config, capture=capture))
+    admin = await aiohttp_client(create_admin_app(
+        server.config, None, device_photo=server.take_device_photo,
+    ))
+    config = replace(server.config, admin_api=replace(server.config.admin_api, port=admin.server.port))
+    web = await aiohttp_client(create_local_test_app(config))
+    listener, url = await _listen(server)
+    photo_path = "/api/devices/session-1/photo"
+    origin = str(web.make_url("/")).rstrip("/")
+    image = b"\xff\xd8\xff\xe0sample\xff\xd9"
+    try:
+        assert (await web.post(photo_path, headers={"Origin": "http://other.test"})).status == 403
+        async with websockets.connect(url, additional_headers={"Device-Id": "photo-board"}) as peer:
+            await peer.send(HELLO_MCP)
+            assert json.loads(await peer.recv())["type"] == "hello"
+            initialize = json.loads(await peer.recv())
+            assert initialize["payload"]["params"]["capabilities"]["vision"]["url"].endswith("/mcp/vision/explain")
+            await _reply_mcp(peer, initialize, {"protocolVersion": "2024-11-05"})
+            await peer.recv()  # notifications/initialized
+            tools = json.loads(await peer.recv())
+            await _reply_mcp(peer, tools, {"tools": [{"name": "self.camera.take_photo"}]})
+            await peer.send('{"type":"ping","nonce":"ready"}')
+            assert json.loads(await peer.recv())["type"] == "pong"
+
+            response_task = asyncio.create_task(web.post(photo_path, headers={"Origin": origin}))
+            try:
+                call = json.loads(await asyncio.wait_for(peer.recv(), 2))
+                params = call["payload"]["params"]
+                assert params["name"] == "self.camera.take_photo"
+                form = FormData()
+                form.add_field("question", params["arguments"]["question"])
+                form.add_field("file", image, filename="photo.jpg", content_type="image/jpeg")
+                upload = await ota.post("/mcp/vision/explain", data=form, headers={"Device-Id": "photo-board"})
+                assert upload.status == 200
+                await _reply_mcp(peer, call, {"content": []})
+                response = await asyncio.wait_for(response_task, 2)
+                assert response.status == 200
+                assert response.headers["Cache-Control"] == "no-store"
+                assert response.content_type == "image/jpeg"
+                assert await response.read() == image
+            finally:
+                if not response_task.done():
+                    response_task.cancel()
+                    await asyncio.gather(response_task, return_exceptions=True)
+    finally:
+        listener.close()
+        await listener.wait_closed()
 
 
 async def _closed(url, *, headers=None, send=None):

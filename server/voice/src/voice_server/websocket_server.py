@@ -14,6 +14,7 @@ from websockets.exceptions import ConnectionClosed
 from voice_server.config import AppConfig
 from voice_server.dialogue import DialogueBackend
 from voice_server.device_mcp import DeviceMcpBridge
+from voice_server.device_photo import DevicePhotoCapture
 from voice_server.compat import wait_for
 from voice_server.protocol.messages import (
     HelloMessage,
@@ -67,6 +68,7 @@ class VoiceWebSocketServer:
         vad_factory: Callable[[], Any],
         music: Any | None = None,
         dialogue_backend: DialogueBackend | None = None,
+        photo_capture: DevicePhotoCapture | None = None,
         session_factory: Callable[..., Any] = VoiceSession,
         id_factory: Callable[[], str] | None = None,
     ) -> None:
@@ -80,6 +82,7 @@ class VoiceWebSocketServer:
         self._vad_factory = vad_factory
         self._music = music
         self._dialogue_backend = dialogue_backend
+        self._photo_capture = photo_capture
         self._session_factory = session_factory
         self._id_factory = id_factory or (lambda: str(uuid.uuid4()))
         self._active_sessions: dict[int, Any] = {}
@@ -126,8 +129,23 @@ class VoiceWebSocketServer:
                 return await bridge.call_tool(name, arguments)
         raise ValueError("设备会话已断开，请刷新设备列表")
 
+    async def take_device_photo(self, session_id: str) -> bytes:
+        if self._photo_capture is None:
+            raise ValueError("板载拍照未启用")
+        for key, session in self._active_sessions.items():
+            if session.session_id != session_id or self._session_client_types.get(key) != "device":
+                continue
+            bridge = self._session_mcp.get(key)
+            if bridge is None:
+                raise ValueError("这台设备没有就绪的摄像头工具")
+            return await self._photo_capture.take(
+                session.device_id,
+                lambda question: bridge.call_tool("self.camera.take_photo", {"question": question}),
+            )
+        raise ValueError("实机语音会话已断开，请唤醒设备")
+
     def _device_vision_capability(self, connection: Any) -> dict[str, str] | None:
-        if not self.config.vision.enabled:
+        if not self.config.vision.enabled and self._photo_capture is None:
             return None
         public_url = urlsplit(self.config.server.public_websocket_url)
         hostname = public_url.hostname

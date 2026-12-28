@@ -13,7 +13,9 @@ from voice_server.memory.service import MemoryService
 READ_ONLY_DEVICE_TOOLS = {"self.motion.get_status", "self.sensor.get_imu", "self.get_device_status"}
 
 
-def create_admin_app(config: AppConfig, memory: MemoryService, *, session_status=None, device_tool_call=None) -> web.Application:
+def create_admin_app(
+    config: AppConfig, memory: MemoryService, *, session_status=None, device_tool_call=None, device_photo=None
+) -> web.Application:
     @web.middleware
     async def admin_auth(request: web.Request, handler):
         if not check_admin_token(request.headers.get("Authorization"), config.admin_api.token):
@@ -118,6 +120,19 @@ def create_admin_app(config: AppConfig, memory: MemoryService, *, session_status
     app.router.add_delete("/api/v1/memory/{device_id}/facts/{fact_key}", forget_fact)
     app.router.add_get("/api/v1/sessions", get_sessions)
     app.router.add_post("/api/v1/sessions/{session_id}/tools", read_device_tool)
+    if device_photo is not None:
+        async def take_photo(request: web.Request) -> web.Response:
+            if request.headers.get("Origin") or request.content_type != "application/json":
+                return _error("请通过本机测试台拍照", status=403)
+            try:
+                image = await device_photo(request.match_info["session_id"])
+            except (ValueError, ConnectionError):
+                return _error("板载拍照失败，请检查设备和摄像头工具状态", status=409)
+            except TimeoutError:
+                return _error("板载摄像头响应超时", status=504)
+            return web.Response(body=image, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+        app.router.add_post("/api/v1/sessions/{session_id}/photo", take_photo)
     return app
 
 

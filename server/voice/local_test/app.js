@@ -11,6 +11,7 @@ const state = {
   voiceSessionId: null, cameraStartPromise: null, cameraReconnectTimer: null, devicesTimer: null, closing: false,
   historyDeviceId: "", expandedDeviceTools: new Set(), deviceToolResults: new Map(), devicesLoaded: false,
   cameraBound: false, deviceCache: new Map(),
+  devicePhoto: null,
 };
 
 function isFilePage() { return location.protocol === "file:"; }
@@ -203,6 +204,51 @@ function renderDeviceTools(session, item) {
   }
 }
 
+async function takeBoardPhoto(sessionId) {
+  if (state.devicePhoto?.pending) return;
+  if (state.devicePhoto?.url) URL.revokeObjectURL(state.devicePhoto.url);
+  const photo = {sessionId, pending: true};
+  state.devicePhoto = photo;
+  renderDevices(state.lastDevices);
+  try {
+    const response = await fetch(`/api/devices/${encodeURIComponent(sessionId)}/photo`, {method: "POST"});
+    if (!response.ok) {
+      const result = await response.json();
+      throw new Error(result.detail || "板载拍照失败");
+    }
+    photo.url = URL.createObjectURL(await response.blob());
+  } catch (error) {
+    photo.error = error.message;
+  } finally {
+    photo.pending = false;
+    renderDevices(state.lastDevices);
+  }
+}
+
+function renderBoardPhoto(session, item) {
+  if (session.client_type !== "device" || !state.info?.device_photo_enabled) return;
+  const mcp = session.mcp;
+  const hasCamera = mcp?.tools?.some(tool => tool.name === "self.camera.take_photo");
+  const photo = state.devicePhoto?.sessionId === session.session_id ? state.devicePhoto : null;
+  if (!hasCamera && !photo) return;
+  const actions = deviceText("div", "button-row device-tool-actions", "");
+  const button = deviceText("button", "", "板载摄像头拍照");
+  button.disabled = session.offline || mcp?.status !== "ready" || !hasCamera || Boolean(state.devicePhoto?.pending);
+  button.addEventListener("click", () => void takeBoardPhoto(session.session_id));
+  actions.append(button);
+  item.append(actions);
+  if (photo?.pending || photo?.error) {
+    item.append(deviceText("p", photo.error ? "device-error" : "hint", photo.error || "正在等待板子上传照片…"));
+  }
+  if (photo?.url) {
+    const image = document.createElement("img");
+    image.className = "device-photo";
+    image.src = photo.url;
+    image.alt = "ESP32 板载摄像头快照";
+    item.append(image);
+  }
+}
+
 function renderDeviceTurn(turn, item) {
   if (!turn) return;
   const labels = {running: "进行中", success: "完成", error: "失败", cancelled: "已打断", no_input: "未识别到有效语音"};
@@ -246,7 +292,7 @@ function renderDevices(payload) {
   if (!sessions.length) {
     const empty = document.createElement("p");
     empty.className = "empty-state";
-    empty.textContent = "当前没有在线设备";
+    empty.textContent = "当前没有在线设备。请唤醒小智开启实机语音会话。";
     list.append(empty);
     return;
   }
@@ -273,6 +319,7 @@ function renderDevices(payload) {
     historyButton.addEventListener("click", () => void loadHistory(session.device_id));
     item.append(heading, detail);
     renderDeviceTools(session, item);
+    renderBoardPhoto(session, item);
     renderDeviceTurn(session.last_turn, item);
     item.append(historyButton);
     list.append(item);
