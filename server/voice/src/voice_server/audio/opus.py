@@ -22,8 +22,10 @@ class OpusCodec:
     def __init__(self) -> None:
         self._input_decoder = opuslib_next.Decoder(16000, 1)
         self._output_encoder = opuslib_next.Encoder(
-            24000, 1, opuslib_next.APPLICATION_AUDIO
+            24000, 1, opuslib_next.APPLICATION_VOIP
         )
+        self._output_encoder.bitrate = 16000
+        self._output_encoder.complexity = 5
 
     def decode_input(self, packet: bytes) -> bytes:
         try:

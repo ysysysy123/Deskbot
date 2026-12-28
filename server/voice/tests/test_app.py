@@ -602,3 +602,20 @@ async def test_separate_vision_endpoint_never_inherits_text_key(configured_provi
         assert not configured_provider_fakes["vision"].options["api_key"]
     finally:
         await application.stop()
+
+
+async def test_voice_websocket_listener_disables_permessage_compression(configured_provider_fakes, monkeypatch):
+    serve_kwargs: dict[str, object] = {}
+
+    async def fake_serve(*args, **kwargs):
+        serve_kwargs.update(kwargs)
+        return FakeResource(Recorder(), "voice")
+
+    monkeypatch.setattr(app_module.websockets, "serve", fake_serve)
+    application = ServerApplication.from_config(AppConfig())
+    try:
+        listener = await application._listener_factories[0]()
+        await listener.close()
+        assert serve_kwargs.get("compression") is None and "compression" in serve_kwargs
+    finally:
+        await application.stop()

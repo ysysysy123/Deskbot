@@ -173,6 +173,7 @@ class ServerApplication:
                 config.server.host,
                 config.server.ws_port,
                 max_size=max(config.server.max_text_bytes, config.server.max_binary_bytes),
+                compression=None,
             ),
             ota_listener_factory=lambda: _start_aiohttp(
                 create_ota_app(config, vision=vision, capture=photo_capture, readiness=lambda: readiness_state),
