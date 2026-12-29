@@ -14,6 +14,7 @@ from websockets.exceptions import ConnectionClosed
 from voice_server.config import AppConfig
 from voice_server.dialogue import DialogueBackend
 from voice_server.device_mcp import DeviceMcpBridge
+from voice_server.device_photo import DevicePhotoCapture
 from voice_server.compat import wait_for
 from voice_server.protocol.messages import (
     HelloMessage,
@@ -67,6 +68,7 @@ class VoiceWebSocketServer:
         vad_factory: Callable[[], Any],
         music: Any | None = None,
         dialogue_backend: DialogueBackend | None = None,
+        photo_capture: DevicePhotoCapture | None = None,
         session_factory: Callable[..., Any] = VoiceSession,
         id_factory: Callable[[], str] | None = None,
     ) -> None:
@@ -80,6 +82,7 @@ class VoiceWebSocketServer:
         self._vad_factory = vad_factory
         self._music = music
         self._dialogue_backend = dialogue_backend
+        self._photo_capture = photo_capture
         self._session_factory = session_factory
         self._id_factory = id_factory or (lambda: str(uuid.uuid4()))
         self._active_sessions: dict[int, Any] = {}
@@ -87,6 +90,7 @@ class VoiceWebSocketServer:
         self._session_mcp: dict[int, DeviceMcpBridge] = {}
         self._session_client_types: dict[int, str] = {}
         self._session_transports: dict[int, WebSocketTransport] = {}
+        self._greeting_audio_cache: dict[str, tuple[bytes, ...]] = {}
         self._session_lock = asyncio.Lock()
 
     @property
@@ -126,16 +130,36 @@ class VoiceWebSocketServer:
                 return await bridge.call_tool(name, arguments)
         raise ValueError("设备会话已断开，请刷新设备列表")
 
+    async def take_device_photo(self, session_id: str) -> bytes:
+        if self._photo_capture is None:
+            raise ValueError("板载拍照未启用")
+        for key, session in self._active_sessions.items():
+            if session.session_id != session_id or self._session_client_types.get(key) != "device":
+                continue
+            bridge = self._session_mcp.get(key)
+            if bridge is None:
+                raise ValueError("这台设备没有就绪的摄像头工具")
+            return await self._photo_capture.take(
+                session.device_id,
+                lambda question: bridge.call_tool("self.camera.take_photo", {"question": question}),
+            )
+        raise ValueError("实机语音会话已断开，请唤醒设备")
+
     def _device_vision_capability(self, connection: Any) -> dict[str, str] | None:
-        if not self.config.vision.enabled:
+        if not self.config.vision.enabled and self._photo_capture is None:
             return None
         public_url = urlsplit(self.config.server.public_websocket_url)
         hostname = public_url.hostname
         if not hostname:
             hostname = connection.local_address[0]
         host = f"[{hostname}]" if ":" in hostname else hostname
-        scheme = "https" if public_url.scheme == "wss" else "http"
-        capability = {"url": f"{scheme}://{host}:{self.config.server.ota_port}/mcp/vision/explain"}
+        if public_url.scheme == "wss":
+            # TLS terminates at the public proxy, not the private OTA listener.
+            port = f":{public_url.port}" if public_url.port else ""
+            origin = f"https://{host}{port}"
+        else:
+            origin = f"http://{host}:{self.config.server.ota_port}"
+        capability = {"url": f"{origin}/mcp/vision/explain"}
         if self.config.auth.mode == "bearer":
             capability["token"] = self.config.auth.token
         return capability
@@ -223,18 +247,21 @@ class VoiceWebSocketServer:
                 audio_packet_interval_s=(
                     0.0 if local_test_turn_events else self.config.audio.frame_duration_ms / 1000.0
                 ),
+                connect_greeting=self.config.tts.connect_greeting,
+                greeting_audio_cache=self._greeting_audio_cache,
             )
             session_key = id(session)
             async with self._session_lock:
-                if len(self._active_sessions) >= self.config.server.max_connections:
-                    raise _CloseConnection(1013)
                 existing = [
                     (key, current)
                     for key, current in self._active_sessions.items()
                     if current.device_id == device_id
                 ]
-                keep = max(0, self.config.server.max_sessions_per_device - 1)
-                for old_key, old_session in existing[: max(0, len(existing) - keep)]:
+                # A reconnect can reuse its own slot before the old socket times out.
+                replace_count = max(0, len(existing) + 1 - self.config.server.max_sessions_per_device)
+                if len(self._active_sessions) - replace_count >= self.config.server.max_connections:
+                    raise _CloseConnection(1013)
+                for old_key, old_session in existing[:replace_count]:
                     await old_session.close()
                     old_transport = self._session_transports.get(old_key)
                     if old_transport is not None:
@@ -242,6 +269,7 @@ class VoiceWebSocketServer:
                             await old_transport.close(code=1000)
                         except ConnectionClosed:
                             pass
+                    self._forget_session(old_key)
                 self._active_sessions[session_key] = session
                 self._session_connected_at[session_key] = time.time()
                 self._session_client_types[session_key] = "browser" if local_test_turn_events else "device"
@@ -264,17 +292,20 @@ class VoiceWebSocketServer:
                 pass
         finally:
             if session is not None:
-                self._active_sessions.pop(id(session), None)
-                self._session_connected_at.pop(id(session), None)
-                self._session_mcp.pop(id(session), None)
-                self._session_client_types.pop(id(session), None)
-                self._session_transports.pop(id(session), None)
+                self._forget_session(id(session))
                 try:
                     await session.close()
                 except Exception:
                     _LOGGER.exception("Failed to close voice session")
             if mcp_bridge is not None:
                 await mcp_bridge.close()
+
+    def _forget_session(self, key: int) -> None:
+        self._active_sessions.pop(key, None)
+        self._session_connected_at.pop(key, None)
+        self._session_mcp.pop(key, None)
+        self._session_client_types.pop(key, None)
+        self._session_transports.pop(key, None)
 
     async def close_active_sessions(self) -> None:
         sessions = tuple(self._active_sessions.values())

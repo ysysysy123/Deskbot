@@ -12,6 +12,27 @@ from voice_server.compat import wait_for
 _LOGGER = logging.getLogger(__name__)
 
 
+MOTION_COMMANDS = {"self.motion.drive", "self.motion.turn", "self.motion.stop"}
+
+
+def motion_acknowledged(result: dict[str, Any]) -> bool | None:
+    """Return None when the device provided neither confirmation nor failure."""
+    if result.get("isError"):
+        return False
+    success = (result.get("structuredContent") or {}).get("success")
+    contents = result.get("content", [])
+    if len(contents) == 1 and contents[0].get("type") == "text":
+        try:
+            value = json.loads(contents[0]["text"])
+        except (ValueError, KeyError):
+            value = None
+        if isinstance(value, dict):
+            value = value.get("success")
+        if isinstance(value, bool):
+            return value and success is not False
+    return success if isinstance(success, bool) else None
+
+
 class DeviceMcpBridge:
     """Initialize and call the MCP server on one connected physical device."""
 
@@ -34,7 +55,7 @@ class DeviceMcpBridge:
         self._status = "initializing"
         self._error: str | None = None
         self._last_call: dict[str, Any] | None = None
-        self._active_motion_calls = 0
+        self._stop_task: asyncio.Task[None] | None = None
         self._motion_needs_stop = False
 
     def start(self) -> None:
@@ -80,7 +101,7 @@ class DeviceMcpBridge:
         except Exception as error:
             self._status = "error"
             self._error = str(error) or "设备 MCP 初始化超时，请重新连接设备"
-            _LOGGER.warning("Device MCP initialization failed: session=%s error=%s", self._session_id, self._error)
+            _LOGGER.warning("Device MCP initialization failed: session=%s error=%s", self._session_id, type(error).__name__)
 
     async def list_tools(self) -> dict[str, Any]:
         self.start()
@@ -94,14 +115,32 @@ class DeviceMcpBridge:
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         await self.list_tools()
+        is_motion = name in {"self.motion.drive", "self.motion.turn"}
+        if is_motion and self._motion_needs_stop:
+            raise ValueError("上次运动停止尚未确认，请先确认设备已停止")
+        if is_motion:
+            fields = {"angular", "duration_ms"}
+            if name == "self.motion.drive":
+                fields.add("linear")
+            if arguments.keys() - fields:
+                raise ValueError("运动参数包含未知字段")
+            duration = arguments.get("duration_ms")
+            if type(duration) is not int or not 1 <= duration <= 5000:
+                raise ValueError("运动时长必须为 1 到 5000 毫秒")
+            for key in ("linear", "angular"):
+                value = arguments.get(key, 0)
+                if type(value) is not int or not -100 <= value <= 100:
+                    raise ValueError(f"{key} 必须为 -100 到 100 的整数")
         call: dict[str, Any] = {"name": name, "status": "running", "started_at": time.time()}
         self._last_call = call
-        is_motion = name.startswith("self.motion.") and name != "self.motion.stop"
-        if is_motion:
-            self._active_motion_calls += 1
+        dispatched = False
         try:
             if not any(tool.get("name") == name for tool in self._tools):
                 raise ValueError("当前设备未提供此工具")
+            if name == "self.motion.stop":
+                # Keep movement blocked through timeouts and cancellation until a positive stop reply.
+                self._motion_needs_stop = True
+            dispatched = True
             result = await self.request(
                 "tools/call", {"name": name, "arguments": arguments},
                 timeout_s=self._photo_timeout_s if name == "self.camera.take_photo" else None,
@@ -124,10 +163,18 @@ class DeviceMcpBridge:
                 if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
             )[:300]
             call["summary"] = summary
-            if result.get("isError"):
+            if name in MOTION_COMMANDS and motion_acknowledged(result) is None:
+                if is_motion:
+                    self._motion_needs_stop = True
+                    await self.stop_active_motion()
+                call.update(status="error", error="设备未确认执行")
+                self._error = call["error"]
+            elif result.get("isError"):
                 call.update(status="error", error=summary or "设备工具执行失败")
                 self._error = call["error"]
             else:
+                if name == "self.motion.stop":
+                    self._motion_needs_stop = False
                 call["status"] = "success"
                 self._error = None
             _LOGGER.info(
@@ -136,6 +183,10 @@ class DeviceMcpBridge:
             )
             return result
         except Exception as error:
+            if is_motion and dispatched:
+                # An unanswered RPC may already have taken effect. Never replay it.
+                self._motion_needs_stop = True
+                await self.stop_active_motion()
             self._error = str(error) or "设备工具响应超时"
             call.update(status="error", error=self._error)
             raise
@@ -145,8 +196,6 @@ class DeviceMcpBridge:
             call.update(status="error", error="工具调用已取消")
             raise
         finally:
-            if is_motion:
-                self._active_motion_calls = max(0, self._active_motion_calls - 1)
             call["finished_at"] = time.time()
 
     def snapshot(self) -> dict[str, Any]:
@@ -160,6 +209,7 @@ class DeviceMcpBridge:
 
     async def request(
         self, method: str, params: dict[str, Any] | None = None, *, timeout_s: float | None = None,
+        sent: asyncio.Event | None = None,
     ) -> Any:
         if self._closed:
             raise ConnectionError("设备 MCP 会话已关闭")
@@ -172,6 +222,8 @@ class DeviceMcpBridge:
             payload["params"] = params
         try:
             await self._transport.send_json({"session_id": self._session_id, "type": "mcp", "payload": payload})
+            if sent is not None:
+                sent.set()
             response = await wait_for(future, timeout_s or self._timeout_s)
         finally:
             self._pending.pop(request_id, None)
@@ -197,6 +249,9 @@ class DeviceMcpBridge:
         if self._initialization is not None and not self._initialization.done():
             self._initialization.cancel()
             await asyncio.gather(self._initialization, return_exceptions=True)
+        if self._stop_task is not None:
+            self._stop_task.cancel()
+            await asyncio.gather(self._stop_task, return_exceptions=True)
         for future in self._pending.values():
             if not future.done():
                 future.set_exception(ConnectionError("设备 MCP 会话已关闭"))
@@ -208,8 +263,23 @@ class DeviceMcpBridge:
             return
         if not any(tool.get("name") == "self.motion.stop" for tool in self._tools):
             return
+        if self._stop_task is not None and not self._stop_task.done():
+            return
+        # abort runs on the only WebSocket reader. Wait for the write, not the ack.
+        sent = asyncio.Event()
+        self._stop_task = asyncio.create_task(self._confirm_stop(sent))
+        self._stop_task.add_done_callback(lambda _: sent.set())
+        await sent.wait()
+
+    async def _confirm_stop(self, sent: asyncio.Event) -> None:
         try:
-            await self.request("tools/call", {"name": "self.motion.stop", "arguments": {}}, timeout_s=1.0)
-            self._motion_needs_stop = False
-        except (asyncio.CancelledError, ConnectionError, TimeoutError, ValueError):
-            _LOGGER.debug("Unable to stop device motion after cancellation: session=%s", self._session_id)
+            result = await self.request(
+                "tools/call", {"name": "self.motion.stop", "arguments": {}}, timeout_s=1.0, sent=sent,
+            )
+            if isinstance(result, dict) and motion_acknowledged(result):
+                self._motion_needs_stop = False
+                return
+        except Exception:
+            _LOGGER.debug("Stop request failed: session=%s", self._session_id, exc_info=True)
+        self._error = "设备停止未确认"
+        _LOGGER.warning("Unconfirmed motion stop: session=%s", self._session_id)

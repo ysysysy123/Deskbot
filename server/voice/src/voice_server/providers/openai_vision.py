@@ -1,7 +1,22 @@
 """Separate visual-model requests; text-only chat never receives image data."""
 
 import inspect
+import re
 from typing import Any
+
+_DEFAULT_VISION_QUESTION = "请简洁描述这张照片里能看到的主要物体和画面内容。"
+_CAPTURE_ONLY_QUESTION = re.compile(
+    r"^(?:(?:小智|小志|请|帮我|麻烦(?:你)?|给我|你|现在|可以|能不能|先|再|打开摄像头|然后)[，,、\s]*)*"
+    r"(?:拍(?:一张|张|个)?照(?:片)?|拍摄(?:像头)?|照相|留个?影|自拍|打开(?:摄像头|相机))"
+    r"(?:一下|吧|吗)?[。.!！?？]*$"
+)
+
+
+def _normalize_vision_question(question: str) -> str:
+    cleaned = question.strip()
+    if not cleaned or _CAPTURE_ONLY_QUESTION.fullmatch(cleaned):
+        return _DEFAULT_VISION_QUESTION
+    return cleaned
 
 
 class OpenAICompatibleVisionProvider:
@@ -19,12 +34,13 @@ class OpenAICompatibleVisionProvider:
         self._max_tokens = max_tokens
 
     async def describe(self, image_data: str, mime_type: str, question: str) -> str:
+        prompt = _normalize_vision_question(question)
         response = await self._client.chat.completions.create(
             model=self._model,
             messages=[
                 {"role": "system", "content": "根据照片回答用户的问题，用简洁中文描述。看不清或无法判断时直接说明，不要猜测。"},
                 {"role": "user", "content": [
-                    {"type": "text", "text": question or "请描述摄像头拍到的画面。"},
+                    {"type": "text", "text": prompt},
                     {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_data}"}},
                 ]},
             ],

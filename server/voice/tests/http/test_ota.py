@@ -187,3 +187,24 @@ async def test_device_photo_requires_configured_vision_and_auth(aiohttp_client):
     assert (await disabled.post("/mcp/vision/explain")).status == 503
     protected = await aiohttp_client(create_ota_app(config_with(auth_mode="bearer", auth_token="test-only")))
     assert (await protected.post("/mcp/vision/explain")).status == 401
+
+
+async def test_upload_rejects_oversized_question_and_duplicate_file_before_inference(aiohttp_client):
+    from aiohttp import FormData
+
+    calls = []
+
+    class Vision:
+        async def describe(self, *args):
+            calls.append(args)
+            return "ok"
+
+    client = await aiohttp_client(create_ota_app(AppConfig(), vision=Vision()))
+    for question, count, status in [("问" * 3000, 1, 413), ("询问", 2, 400)]:
+        form = FormData()
+        form.add_field("question", question)
+        for _ in range(count):
+            form.add_field("file", b"JPEG", filename="camera.jpg", content_type="image/jpeg")
+        response = await client.post("/mcp/vision/explain", data=form, chunked=True)
+        assert response.status == status
+    assert not calls

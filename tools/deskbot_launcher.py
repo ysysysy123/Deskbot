@@ -76,13 +76,15 @@ def zhipu_settings() -> dict[str, str]:
 
     base_url = value("VOICE_LLM_BASE_URL", ZHIPU_DEFAULT_BASE_URL)
     api_key = value("VOICE_LLM_API_KEY")
+    vision_url = value("VOICE_VISION_BASE_URL") or base_url
+    shared_endpoint = vision_url.rstrip("/") == base_url.rstrip("/")
     return {
         "base_url": base_url,
         "model": value("VOICE_LLM_MODEL", ZHIPU_DEFAULT_TEXT_MODEL),
         "api_key": api_key,
-        "vision_base_url": value("VOICE_VISION_BASE_URL") or base_url,
+        "vision_base_url": vision_url,
         "vision_model": value("VOICE_VISION_MODEL", ZHIPU_DEFAULT_VISION_MODEL),
-        "vision_api_key": value("VOICE_VISION_API_KEY") or api_key,
+        "vision_api_key": value("VOICE_VISION_API_KEY") or (api_key if shared_endpoint else ""),
     }
 
 

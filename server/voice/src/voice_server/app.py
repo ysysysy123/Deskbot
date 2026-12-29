@@ -13,7 +13,8 @@ from aiohttp import web
 from voice_server.admin_api import create_admin_app
 from voice_server.auth import build_authenticator
 from voice_server.camera_dialogue import CameraMcpDialogueBackend
-from voice_server.config import AppConfig
+from voice_server.config import AppConfig, _is_loopback
+from voice_server.device_photo import DevicePhotoCapture
 from voice_server.dialogue import DialogueBackend
 from voice_server.memory.service import MemoryService
 from voice_server.memory.sqlite import SQLiteMemoryProvider
@@ -70,6 +71,8 @@ class ServerApplication:
         # load_config must read VOICE_OPUS_DLL_DIR before the native codec imports.
         from voice_server.audio.opus import OpusCodec
 
+        # ONNX weights are shared. Each stream retains its own recurrent state.
+        vad_session = SileroVADProvider.create_session(config.vad.model_path)
         memory_store = SQLiteMemoryProvider(
             Path(config.memory.database_path),
             context_limit=config.memory.context_limit,
@@ -90,10 +93,12 @@ class ServerApplication:
             timeout_s=config.llm.timeout_s,
             max_retries=config.llm.max_retries,
         )
+        vision_url = config.vision.base_url or config.llm.base_url
+        shared_endpoint = vision_url.rstrip("/") == config.llm.base_url.rstrip("/")
         vision = OpenAICompatibleVisionProvider(
-            base_url=config.vision.base_url or config.llm.base_url,
+            base_url=vision_url,
             model=config.vision.model,
-            api_key=config.vision.api_key or config.llm.api_key,
+            api_key=config.vision.api_key or (config.llm.api_key if shared_endpoint else ""),
             timeout_s=config.vision.timeout_seconds,
         ) if dialogue_backend is None and config.mcp.enabled and config.vision.enabled else None
         if dialogue_backend is None and config.mcp.enabled:
@@ -111,6 +116,7 @@ class ServerApplication:
                 voice=config.tts.voice,
                 rate=config.tts.rate,
                 volume=config.tts.volume,
+                max_retries=config.tts.max_retries,
             )
         music = MusicProvider(
             ffmpeg_path=config.music.ffmpeg_path,
@@ -126,6 +132,10 @@ class ServerApplication:
             idle_delay_s=config.memory.idle_delay_s,
             batch_limit=config.memory.context_limit,
         )
+        photo_capture = DevicePhotoCapture() if (
+            config.mcp.enabled and "self.camera.take_photo" in config.mcp.allowed_device_tools
+            and _is_loopback(config.admin_api.host)
+        ) else None
         websocket_server = VoiceWebSocketServer(
             config=config,
             authenticator=build_authenticator(config.auth),
@@ -136,16 +146,19 @@ class ServerApplication:
             codec_factory=OpusCodec,
             vad_factory=lambda: SileroVADProvider(
                 config.vad.model_path,
+                inference_session=vad_session,
                 speech_threshold=config.vad.speech_threshold,
                 silence_threshold=config.vad.silence_threshold,
             ),
             music=music,
             dialogue_backend=dialogue_backend,
+            photo_capture=photo_capture,
         )
         readiness_state: dict[str, object] = {
             "status": "starting",
             "providers": {
                 "asr": "loaded",
+                "vad": "loaded",
                 "llm": "configured",
                 "tts": config.tts.provider,
             },
@@ -160,9 +173,10 @@ class ServerApplication:
                 config.server.host,
                 config.server.ws_port,
                 max_size=max(config.server.max_text_bytes, config.server.max_binary_bytes),
+                compression=None,
             ),
             ota_listener_factory=lambda: _start_aiohttp(
-                create_ota_app(config, vision=vision, readiness=lambda: readiness_state),
+                create_ota_app(config, vision=vision, capture=photo_capture, readiness=lambda: readiness_state),
                 config.server.ota_host,
                 config.server.ota_port,
             ),
@@ -172,6 +186,7 @@ class ServerApplication:
                     memory_service,
                     session_status=websocket_server.session_snapshot,
                     device_tool_call=websocket_server.call_device_tool,
+                    device_photo=websocket_server.take_device_photo if photo_capture else None,
                 ),
                 config.admin_api.host,
                 config.admin_api.port,
@@ -262,7 +277,7 @@ class _AiohttpListener:
 
 
 async def _start_aiohttp(app: web.Application, host: str, port: int) -> _AiohttpListener:
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
         site = web.TCPSite(runner, host, port)

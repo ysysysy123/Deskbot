@@ -4,9 +4,14 @@ from dataclasses import replace
 
 import pytest
 import websockets
+from aiohttp import FormData
 
+from voice_server.admin_api import create_admin_app
 from voice_server.auth import BearerTokenAuthenticator, NoAuthAuthenticator
 from voice_server.config import AppConfig, ServerConfig
+from voice_server.device_photo import DevicePhotoCapture
+from voice_server.local_testing import create_local_test_app
+from voice_server.ota import create_ota_app
 from voice_server.protocol.messages import make_server_hello
 from voice_server.websocket_server import VoiceWebSocketServer
 
@@ -59,7 +64,7 @@ class FakeSession:
         self.closed = True
 
 
-def _server(*, config=None, authenticator=None, sessions=None, codecs=None, vads=None):
+def _server(*, config=None, authenticator=None, sessions=None, codecs=None, vads=None, photo_capture=None):
     sessions = [] if sessions is None else sessions
     codecs = [] if codecs is None else codecs
     vads = [] if vads is None else vads
@@ -75,6 +80,7 @@ def _server(*, config=None, authenticator=None, sessions=None, codecs=None, vads
         memory=object(),
         codec_factory=lambda: codecs.append(object()) or codecs[-1],
         vad_factory=lambda: vads.append(object()) or vads[-1],
+        photo_capture=photo_capture,
         session_factory=lambda **kwargs: sessions.append(FakeSession(**kwargs)) or sessions[-1],
         id_factory=lambda: "session-1",
     )
@@ -84,6 +90,58 @@ async def _listen(server):
     listener = await websockets.serve(server.handle_connection, "127.0.0.1", 0, max_size=None)
     port = listener.sockets[0].getsockname()[1]
     return listener, f"ws://127.0.0.1:{port}/xiaozhi/v1/"
+
+
+async def test_local_preview_calls_board_and_returns_its_jpeg(aiohttp_client):
+    capture = DevicePhotoCapture()
+    server = _server(photo_capture=capture)
+    ota = await aiohttp_client(create_ota_app(server.config, capture=capture))
+    admin = await aiohttp_client(create_admin_app(
+        server.config, None, device_photo=server.take_device_photo,
+    ))
+    config = replace(server.config, admin_api=replace(server.config.admin_api, port=admin.server.port))
+    web = await aiohttp_client(create_local_test_app(config))
+    listener, url = await _listen(server)
+    photo_path = "/api/devices/session-1/photo"
+    origin = str(web.make_url("/")).rstrip("/")
+    image = b"\xff\xd8\xff\xe0sample\xff\xd9"
+    try:
+        assert (await web.post(photo_path, headers={"Origin": "http://other.test"})).status == 403
+        async with websockets.connect(url, additional_headers={"Device-Id": "photo-board"}) as peer:
+            await peer.send(HELLO_MCP)
+            assert json.loads(await peer.recv())["type"] == "hello"
+            initialize = json.loads(await peer.recv())
+            assert initialize["payload"]["params"]["capabilities"]["vision"]["url"].endswith("/mcp/vision/explain")
+            await _reply_mcp(peer, initialize, {"protocolVersion": "2024-11-05"})
+            await peer.recv()  # notifications/initialized
+            tools = json.loads(await peer.recv())
+            await _reply_mcp(peer, tools, {"tools": [{"name": "self.camera.take_photo"}]})
+            await peer.send('{"type":"ping","nonce":"ready"}')
+            assert json.loads(await peer.recv())["type"] == "pong"
+
+            response_task = asyncio.create_task(web.post(photo_path, headers={"Origin": origin}))
+            try:
+                call = json.loads(await asyncio.wait_for(peer.recv(), 2))
+                params = call["payload"]["params"]
+                assert params["name"] == "self.camera.take_photo"
+                form = FormData()
+                form.add_field("question", params["arguments"]["question"])
+                form.add_field("file", image, filename="photo.jpg", content_type="image/jpeg")
+                upload = await ota.post("/mcp/vision/explain", data=form, headers={"Device-Id": "photo-board"})
+                assert upload.status == 200
+                await _reply_mcp(peer, call, {"content": []})
+                response = await asyncio.wait_for(response_task, 2)
+                assert response.status == 200
+                assert response.headers["Cache-Control"] == "no-store"
+                assert response.content_type == "image/jpeg"
+                assert await response.read() == image
+            finally:
+                if not response_task.done():
+                    response_task.cancel()
+                    await asyncio.gather(response_task, return_exceptions=True)
+    finally:
+        listener.close()
+        await listener.wait_closed()
 
 
 async def _closed(url, *, headers=None, send=None):
@@ -325,9 +383,10 @@ async def test_mcp_feature_is_ignored_when_server_mcp_is_disabled():
         await listener.wait_closed()
 
 
-async def test_new_connection_replaces_stale_session_for_same_device():
+@pytest.mark.parametrize("capacity", [1, 8])
+async def test_new_connection_replaces_stale_session_for_same_device(capacity):
     base = AppConfig()
-    config = replace(base, server=replace(base.server, max_sessions_per_device=1))
+    config = replace(base, server=replace(base.server, max_connections=capacity, max_sessions_per_device=1))
     sessions = []
     server = _server(config=config, sessions=sessions)
     listener, url = await _listen(server)
@@ -335,13 +394,17 @@ async def test_new_connection_replaces_stale_session_for_same_device():
         first = await websockets.connect(url, additional_headers={"Device-Id": "same-device"})
         await first.send(HELLO)
         await first.recv()
+        if capacity == 1:
+            assert await _closed(url, headers={"Device-Id": "other-device"}, send=HELLO) == 1013
         second = await websockets.connect(url, additional_headers={"Device-Id": "same-device"})
         await second.send(HELLO)
-        await second.recv()
+        assert json.loads(await second.recv())["type"] == "hello"
         with pytest.raises(websockets.ConnectionClosed):
             await first.recv()
         assert sessions[0].closed is True
         assert server.active_session_count == 1
+        await second.send('{"type":"ping"}')
+        assert json.loads(await second.recv()) == {"type": "pong"}
         await second.close()
     finally:
         listener.close()
@@ -496,3 +559,100 @@ async def test_wrong_path_closes_policy_and_factories_are_per_connection():
     finally:
         listener.close()
         await listener.wait_closed()
+
+
+async def test_cancelled_drive_stop_ack_does_not_block_websocket_reader():
+    from tests.fakes import FakeMemory
+    from voice_server.camera_dialogue import CameraMcpDialogueBackend
+    from voice_server.session import VoiceSession
+
+    server = _server()
+    server._session_factory = VoiceSession
+    server._memory = FakeMemory()
+    server._dialogue_backend = CameraMcpDialogueBackend(None, mcp_url="http://unused")
+    listener, url = await _listen(server)
+    async with listener, websockets.connect(url, additional_headers={"Device-Id": "mock"}) as client:
+        async def receive():
+            return json.loads(await asyncio.wait_for(client.recv(), 2))
+
+        await client.send(HELLO_MCP)
+        assert (await receive())["type"] == "hello"
+        await _reply_mcp(client, await receive(), {})
+        assert (await receive())["payload"]["method"] == "notifications/initialized"
+        await _reply_mcp(client, await receive(), {"tools": [
+            {"name": "self.motion.drive"}, {"name": "self.motion.stop"},
+        ]})
+        await client.send('{"type":"listen","state":"detect","text":"前进一下"}')
+        assert (await receive())["type"] == "stt"
+        assert (await receive())["payload"]["params"]["name"] == "self.motion.drive"
+        await client.send('{"type":"abort"}')
+        stop = await receive()
+        assert stop["payload"]["params"]["name"] == "self.motion.stop"
+
+        # Withhold the ack. The reader must service pings while it is pending.
+        await client.send('{"type":"ping"}')
+        assert (await receive())["type"] == "pong"
+        bridge = next(iter(server._session_mcp.values()))
+        assert stop["payload"]["id"] in bridge._pending
+        with pytest.raises(ValueError, match="停止"):
+            await bridge.call_tool("self.motion.drive", {"duration_ms": 500})
+        await _reply_mcp(client, stop, {"content": [{"type": "text", "text": "true"}]})
+        await asyncio.wait_for(bridge._stop_task, 2)
+        assert not bridge._motion_needs_stop
+        assert not bridge._pending
+
+
+@pytest.mark.parametrize("authority", ["voice.example", "voice.example:8443", "[2001:db8::1]:9443"])
+def test_vision_uses_public_tls_origin_instead_of_internal_ota_port(authority):
+    base = AppConfig()
+    config = replace(base, server=replace(base.server, public_websocket_url=f"wss://{authority}/xiaozhi/v1/"),
+                     vision=replace(base.vision, enabled=True))
+    server = _server(config=config)
+    assert server._device_vision_capability(None) == {"url": f"https://{authority}/mcp/vision/explain"}
+
+
+async def test_connect_greeting_runs_on_device_listen_start_and_not_on_probe():
+    from tests.fakes import FakeCodec, FakeMemory, FakeTTS, FakeVAD
+    from voice_server.session import VoiceSession
+
+    base = AppConfig()
+    config = replace(base, tts=replace(base.tts, connect_greeting="已连接"))
+    tts = FakeTTS({"已连接": [b"pcm-conn"]})
+    server = _server(config=config)
+    server._session_factory = VoiceSession
+    server._tts = tts
+    server._memory = FakeMemory()
+    server._codec_factory = lambda: FakeCodec(decoded=b"p" * 1920, encoded={b"pcm-conn": [b"opus-conn"]})
+    server._vad_factory = lambda: FakeVAD(False)
+    listener, url = await _listen(server)
+    async with listener:
+        # Health probe (hello + ping) must never trigger connect_greeting or TTS.
+        async with websockets.connect(url, additional_headers={"Device-Id": "probe"}) as probe:
+            await probe.send(HELLO)
+            assert json.loads(await asyncio.wait_for(probe.recv(), 2))["type"] == "hello"
+            await probe.send('{"type":"ping"}')
+            assert json.loads(await asyncio.wait_for(probe.recv(), 2))["type"] == "pong"
+        assert tts.texts == []
+
+        # Real device sends listen.start(realtime) -> receives "已连接" audio; reconnect uses cache.
+        for expected_tts_calls in (1, 1):
+            async with websockets.connect(url, additional_headers={"Device-Id": "board-1"}) as device:
+                await device.send(HELLO)
+                assert json.loads(await asyncio.wait_for(device.recv(), 2))["type"] == "hello"
+                await device.send('{"type":"listen","state":"start","mode":"realtime"}')
+                received_text = None
+                received_audio = False
+                while True:
+                    frame = await asyncio.wait_for(device.recv(), 2)
+                    if isinstance(frame, bytes):
+                        assert frame == b"opus-conn"
+                        received_audio = True
+                        continue
+                    payload = json.loads(frame)
+                    if payload.get("type") == "tts" and payload.get("state") == "sentence_start":
+                        received_text = payload.get("text")
+                    if payload.get("type") == "tts" and payload.get("state") == "stop":
+                        break
+                assert received_text == "已连接"
+                assert received_audio is True
+                assert len(tts.texts) == expected_tts_calls

@@ -10,7 +10,7 @@ from aiohttp import web
 
 from tests.fakes import FakeASR, FakeLLM, FakeMemory, FakeTTS, FakeVAD
 from voice_server.audio.opus import OpusCodec
-from voice_server.auth import BearerTokenAuthenticator
+from voice_server.auth import build_authenticator
 from voice_server.config import AppConfig
 from voice_server.local_testing import BrowserCodec, create_local_test_app
 from voice_server.ota import create_ota_app
@@ -30,19 +30,19 @@ class LevelVAD:
 
 
 @asynccontextmanager
-async def voice_peer(port, *, tts=None, asr=None, llm=None, config=None):
+async def voice_peer(port, *, tts=None, asr=None, llm=None, config=None, auth_mode="bearer"):
     base = config or AppConfig()
     config = replace(
         base,
         server=replace(base.server, host="127.0.0.1", ws_port=port),
-        auth=replace(base.auth, mode="bearer", token="test-device-token"),
+        auth=replace(base.auth, mode=auth_mode, token="test-device-token"),
     )
     asr = asr or FakeASR("麦克风识别文本")
     llm = llm or FakeLLM(["测试回答。"])
     memory = FakeMemory()
     tts = tts or FakeTTS({"测试回答。": [b"\0" * 2880]})
     voice = VoiceWebSocketServer(
-        config=config, authenticator=BearerTokenAuthenticator(config.auth.token),
+        config=config, authenticator=build_authenticator(config.auth),
         asr=asr, llm=llm, tts=tts, memory=memory,
         codec_factory=OpusCodec, vad_factory=FakeVAD,
     )
@@ -94,6 +94,30 @@ async def send_continuous_utterance(ws, *, speech_chunks=1, silence_chunks=6):
         await ws.send_bytes(speech)
     for _ in range(silence_chunks):
         await ws.send_bytes(b"\0" * 1920)
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_local_eyes_use_explicit_port_and_report_board_ack(
+    aiohttp_client, unused_tcp_port, monkeypatch, confirmed,
+):
+    calls = []
+
+    def send(port, action):
+        calls.append((port, action))
+        return confirmed
+
+    monkeypatch.setattr("voice_server.local_testing.send_eye_command", send)
+    tts = FakeTTS({"看我的眼睛。": [b"\0" * 2880]})
+    async with voice_peer(unused_tcp_port, tts=tts) as (config, _, llm, _):
+        config = replace(config, local_test=replace(config.local_test, dualeye_port="mock"))
+        client = await aiohttp_client(create_local_test_app(config))
+        ws = await connect(client)
+        await ws.send_json({"type": "listen", "state": "detect", "text": "你好，眨一下眼睛。"})
+        events = await read_until(ws, lambda event: event["type"] == "test.eyes")
+        assert events[-1] == {"type": "test.eyes", "action": "eye_blink", "confirmed": confirmed}
+        assert calls == [("mock", "eye_blink")]
+        assert not llm.messages
+        await ws.close()
 
 
 async def test_browser_text_and_mic_reach_real_voice_protocol(aiohttp_client, unused_tcp_port):
@@ -424,3 +448,47 @@ async def test_device_diagnostics_proxy_preserves_session_and_errors(aiohttp_cli
     rejected = await client.post('/api/devices/exact-session/tools', json={'name':'self.sensor.get_imu'}, headers={'Origin':'https://unrelated.example'})
     assert rejected.status == 403
     assert len(received) == 1
+
+
+async def test_health_requires_accepted_hello_not_just_http_upgrade(aiohttp_client, unused_tcp_port):
+    async with voice_peer(unused_tcp_port) as (config, *_):
+        local = await aiohttp_client(create_ota_app(config))
+        wrong = replace(config, auth=replace(config.auth, token="invalid"),
+                        server=replace(config.server, ota_host="127.0.0.1", ota_port=local.server.port),
+                        llm=replace(config.llm, base_url=str(local.make_url("/"))))
+        client = await aiohttp_client(create_local_test_app(wrong))
+        health = await (await client.get("/api/health")).json()
+        assert health["voice"]["ok"] is False
+        assert health["ota"]["ok"] is True
+
+
+async def test_probe_checks_ready_and_authenticated_voice_without_dialogue(aiohttp_client, unused_tcp_port):
+    from voice_server.local_testing import probe_service
+
+    async with voice_peer(unused_tcp_port) as (config, asr, llm, _):
+        state = {"status": "starting"}
+        ota = await aiohttp_client(create_ota_app(config, readiness=lambda: state))
+        config = replace(config, server=replace(config.server, ota_host="127.0.0.1", ota_port=ota.server.port))
+        assert await probe_service(config) == {"voice": True, "ota": False}
+        state["status"] = "ready"
+        assert await probe_service(config) == {"voice": True, "ota": True}
+        wrong = replace(config, auth=replace(config.auth, token="wrong"))
+        assert await probe_service(wrong) == {"voice": False, "ota": True}
+        assert not asr.inputs and not llm.messages
+
+
+@pytest.mark.parametrize("mode, include_token, failed", [
+    ("none", False, "voice"),
+    ("bearer", True, "ota"),
+])
+async def test_probe_detects_stale_access_policy(aiohttp_client, unused_tcp_port, mode, include_token, failed):
+    from voice_server.local_testing import probe_service
+
+    async with voice_peer(unused_tcp_port, auth_mode=mode) as (running, asr, llm, _):
+        ota_config = replace(running, auth=replace(running.auth, ota_include_token=include_token))
+        ota = await aiohttp_client(create_ota_app(ota_config))
+        expected = replace(running, auth=replace(running.auth, mode="bearer"),
+                           server=replace(running.server, ota_host="127.0.0.1", ota_port=ota.server.port))
+        result = await probe_service(expected)
+        assert result[failed] is False
+        assert not asr.inputs and not llm.messages

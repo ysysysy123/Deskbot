@@ -62,7 +62,12 @@ def create_provider(kind: str, config: AppConfig) -> Any:
         return LocalCommandTTSProvider(config.tts.command)
     from voice_server.providers.edge_tts import EdgeTTSProvider
 
-    return EdgeTTSProvider(voice=config.tts.voice, rate=config.tts.rate, volume=config.tts.volume)
+    return EdgeTTSProvider(
+        voice=config.tts.voice,
+        rate=config.tts.rate,
+        volume=config.tts.volume,
+        max_retries=config.tts.max_retries,
+    )
 
 
 async def measure(kind: str, provider: Any, config: AppConfig, text: str, pcm: bytes) -> dict[str, Any]:

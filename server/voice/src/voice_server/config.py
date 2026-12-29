@@ -94,7 +94,9 @@ class TtsConfig:
     volume: str = "+0%"
     command: str = ""
     timeout_s: float = 30.0
+    max_retries: int = 3
     error_text: str = "抱歉，服务暂时不可用。"
+    connect_greeting: str = ""
 
 
 @dataclass(frozen=True)
@@ -132,6 +134,7 @@ class MemoryConfig:
 class LocalTestConfig:
     host: str = "127.0.0.1"
     port: int = 8006
+    dualeye_port: str = ""
 
 
 @dataclass(frozen=True)
@@ -357,6 +360,8 @@ def _validate(config: AppConfig) -> None:
 
     if config.llm.max_retries < 0:
         raise ConfigError("llm.max_retries must not be negative")
+    if config.tts.max_retries < 0:
+        raise ConfigError("tts.max_retries must not be negative")
     if config.dialogue.first_clause_chars < 0:
         raise ConfigError("dialogue.first_clause_chars must not be negative")
     if config.memory.max_messages_per_device < 0:
@@ -402,6 +407,8 @@ def _validate(config: AppConfig) -> None:
     if config.vision.enabled and not config.vision.model:
         raise ConfigError("vision.model is required when vision is enabled")
 
+    if not _is_loopback(config.local_test.host):
+        raise ConfigError("local_test.host must be loopback because the tester proxies admin requests")
     if not _is_loopback(config.admin_api.host) and not config.admin_api.token.strip():
         raise ConfigError("memory admin token is required for a non-loopback admin host")
 

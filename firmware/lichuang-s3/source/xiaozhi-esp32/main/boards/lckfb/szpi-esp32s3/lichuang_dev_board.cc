@@ -3,6 +3,7 @@
 #include "display/lcd_display.h"
 #include "display/emote_display.h"
 #include "application.h"
+#include "eye_uart_link.h"
 #include "button.h"
 #include "config.h"
 #include "i2c_device.h"
@@ -88,6 +89,12 @@ public:
                        Qmi8658* imu, Esp32Camera* camera)
         : SpiLcdDisplay(panel_io, panel, width, height, offset_x, offset_y, mirror_x, mirror_y, swap_xy),
           motion_controller_(motion), imu_(imu), camera_(camera) {}
+
+    void SetEmotion(const char* emotion) override {
+        if (emotion && !dualeye::EyeUartLink::Instance().SetEmotion(emotion)) {
+            SpiLcdDisplay::SetEmotion(emotion);
+        }
+    }
 
     virtual void SetupUI() override {
         DisplayLockGuard lock(this);
@@ -452,7 +459,21 @@ private:
             char line[64];
             while (true) {
                 if (fgets(line, sizeof(line), stdin) != nullptr) {
-                    if (strncmp(line, "DUMP_FRAME", 10) == 0) {
+                    const std::string_view command(line, strcspn(line, "\r\n"));
+                    if (command.starts_with("EYE_EXPR ")) {
+                        const auto name = command.substr(9);
+                        if (!dualeye::Request(name).empty()) {
+                            dualeye::EyeUartLink::Instance().SetEmotion(name);
+                            printf("ACK:EYE_EXPR\n");
+                        } else {
+                            printf("ERR:EYE_EXPR\n");
+                        }
+                        fflush(stdout);
+                    } else if (command == "EYE_TEST") {
+                        dualeye::EyeUartLink::Instance().RequestTest();
+                        printf("ACK:EYE_TEST\n");
+                        fflush(stdout);
+                    } else if (strncmp(line, "DUMP_FRAME", 10) == 0) {
                         b->DumpCameraFrame();
                     } else if (strncmp(line, "SET_CLK_INV ", 12) == 0) {
                         int v = atoi(line + 12);
@@ -515,6 +536,7 @@ private:
             vTaskDelay(pdMS_TO_TICKS(60));
 
             // 4. Register MCP tools and serial diagnostic task
+            dualeye::EyeUartLink::Instance().Start();
             b->RegisterDeferredTools();
             b->StartSerialDiagnosticTask();
 
@@ -550,6 +572,10 @@ public:
             i2c_bus_, 
             pca9557_);
         return &audio_codec;
+    }
+
+    Led* GetLed() override {
+        return &dualeye::EyeUartLink::Instance();
     }
 
     virtual Display* GetDisplay() override {

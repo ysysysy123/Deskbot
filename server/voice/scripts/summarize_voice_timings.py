@@ -9,7 +9,8 @@ from pathlib import Path
 import statistics
 
 
-METRICS = ("asr_ms", "memory_ms", "first_text_ms", "first_sentence_ms", "first_tts_request_ms", "first_pcm_ms", "first_audio_ms", "output_audio_ms", "total_ms")
+METRICS = ("asr_ms", "memory_ms", "tool_discovery_ms", "model_first_delta_ms", "speech_hold_ms",
+               "first_text_ms", "first_sentence_ms", "first_tts_request_ms", "first_pcm_ms", "first_audio_ms", "output_audio_ms", "total_ms")
 
 
 def summarize(rows):

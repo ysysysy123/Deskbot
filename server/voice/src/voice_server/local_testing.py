@@ -10,11 +10,13 @@ from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, WSMsgType, web
 
-from voice_server.config import AppConfig
+from voice_server.config import AppConfig, _is_loopback
 from voice_server.compat import wait_for
 from voice_server.camera_mcp import CameraMCPBridge
+from voice_server.expressions import browser_action
+from voice_server.local_eyes import send_eye_command
 from voice_server.protocol.messages import AbortMessage, ListenMessage, parse_client_message
 from voice_server.providers.silero import SileroVADProvider
 
@@ -29,6 +31,61 @@ def _local_host(host: str) -> str:
     if host in {"0.0.0.0", "::", ""}:
         return "127.0.0.1"
     return f"[{host}]" if ":" in host else host
+
+
+async def probe_voice(config: AppConfig) -> dict[str, object]:
+    """Check application-level acceptance. A rejected device can still upgrade to WS."""
+    url = f"ws://{_local_host(config.server.host)}:{config.server.ws_port}/xiaozhi/v1/"
+    headers = {"Device-Id": "deskbot-health-probe", "Client-Id": "deskbot-local-test"}
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=3)) as client:
+            if config.auth.mode == "bearer":
+                # A stale process with auth disabled would accept the positive check too.
+                async with client.ws_connect(url, headers=headers, max_msg_size=65536) as anonymous:
+                    await anonymous.send_json(HELLO)
+                    rejection = await anonymous.receive(timeout=3)
+                    if rejection.type != WSMsgType.CLOSE or rejection.data != 1008:
+                        return {"ok": False, "detail": "未确认语音服务拒绝匿名连接，请检查运行中的鉴权配置"}
+                headers["Authorization"] = f"Bearer {config.auth.token}"
+            async with client.ws_connect(url, headers=headers, max_msg_size=65536) as ws:
+                await ws.send_json(HELLO)
+                message = await ws.receive(timeout=3)
+                if message.type == WSMsgType.TEXT:
+                    reply = json.loads(message.data)
+                    if (isinstance(reply, dict) and reply.get("type") == "hello"
+                            and reply.get("version") == 1 and reply.get("session_id")
+                            and reply.get("audio_params") == {**HELLO["audio_params"], "sample_rate": 24000}):
+                        return {"ok": True, "detail": "语音握手通过，模型效果需发起对话验证"}
+    except (ClientError, OSError, asyncio.TimeoutError, ValueError):
+        return {"ok": False, "detail": "语音服务不可达或握手超时"}
+    return {"ok": False, "detail": "语音握手未通过，请检查设备认证、连接上限和音频配置"}
+
+
+async def probe_ota(ota_url: str, *, require_private_token: bool = False) -> dict[str, object]:
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=2)) as client:
+            async with client.get(ota_url + "/health") as response:
+                ok = response.status == 200 and (await response.json()).get("status") == "ok"
+            async with client.get(ota_url + "/readyz") as response:
+                ready = response.status == 200 and (await response.json()).get("status") == "ready"
+                ok = ok and ready
+            if not ok:
+                return {"ok": False, "detail": "OTA 进程存在但尚未就绪"}
+            if require_private_token:
+                async with client.get(ota_url + "/xiaozhi/ota/", allow_redirects=False) as response:
+                    websocket = (await response.json()).get("websocket")
+                    if response.status != 200 or not isinstance(websocket, dict) or "token" in websocket:
+                        return {"ok": False, "detail": "请检查 OTA 配置是否返回设备凭据"}
+            return {"ok": True, "detail": "OTA 已就绪"}
+    except Exception:
+        return {"ok": False, "detail": "OTA 服务未启动或不可达"}
+
+
+async def probe_service(config: AppConfig) -> dict[str, bool]:
+    ota_url = f"http://{_local_host(config.server.ota_host)}:{config.server.ota_port}"
+    private = config.auth.mode == "bearer" and not config.auth.ota_include_token
+    voice, ota = await asyncio.gather(probe_voice(config), probe_ota(ota_url, require_private_token=private))
+    return {"voice": bool(voice["ok"]), "ota": bool(ota["ok"])}
 
 
 class BrowserCodec:
@@ -91,6 +148,7 @@ def create_local_test_app(
     connections: set[web.WebSocketResponse] = set()
     camera_connections: set[web.WebSocketResponse] = set()
     camera_mcp = CameraMCPBridge()
+    eye_lock = asyncio.Lock()
 
     async def index(request: web.Request) -> web.FileResponse:
         return web.FileResponse(assets / "index.html")
@@ -111,35 +169,12 @@ def create_local_test_app(
             "readiness": readiness(config),
             "llm_model": config.llm.model,
             "camera_tools_enabled": config.mcp.enabled,
+            "device_photo_enabled": config.mcp.enabled and _is_loopback(config.admin_api.host)
+            and "self.camera.take_photo" in config.mcp.allowed_device_tools,
             "vision_model": config.vision.model if config.vision.enabled else None,
         })
 
     async def health(request: web.Request) -> web.Response:
-        async def probe_voice():
-            headers = {"Device-Id": "deskbot-health-probe", "Client-Id": "deskbot-local-test"}
-            if config.auth.mode == "bearer" and config.auth.token:
-                headers["Authorization"] = f"Bearer {config.auth.token}"
-            try:
-                async with ClientSession(timeout=ClientTimeout(total=2)) as client:
-                    async with client.ws_connect(voice_url, headers=headers, max_msg_size=65536):
-                        pass
-                return {"ok": True, "detail": "语音端口可连接；模型效果需发起对话验证"}
-            except (OSError, TimeoutError):
-                return {"ok": False, "detail": "语音服务未启动或端口不可达"}
-
-        async def probe_ota():
-            try:
-                async with ClientSession(timeout=ClientTimeout(total=2)) as client:
-                    async with client.get(ota_url + "/health") as response:
-                        ok = response.status == 200 and (await response.json()).get("status") == "ok"
-                    async with client.get(ota_url + "/readyz") as response:
-                        ready = response.status == 200 and (await response.json()).get("status") == "ready"
-                        ok = ok and ready
-                        detail = "OTA 已就绪" if ok else "OTA 进程存在但尚未就绪"
-                        return {"ok": ok, "detail": detail}
-            except Exception:
-                return {"ok": False, "detail": "OTA 服务未启动或不可达"}
-
         async def probe_llm():
             headers = {"Authorization": f"Bearer {config.llm.api_key}"} if config.llm.api_key else {}
             try:
@@ -156,7 +191,7 @@ def create_local_test_app(
             except Exception:
                 return {"ok": False, "detail": "LLM 模型列表不可达；可运行 LLM 测速验证"}
 
-        voice, ota, llm = await asyncio.gather(probe_voice(), probe_ota(), probe_llm())
+        voice, ota, llm = await asyncio.gather(probe_voice(config), probe_ota(ota_url), probe_llm())
         return web.json_response({"voice": voice, "ota": ota, "llm": llm})
 
     async def devices(request: web.Request) -> web.Response:
@@ -499,6 +534,20 @@ def create_local_test_app(
                             elif message.type == WSMsgType.ERROR:
                                 break
 
+                    async def show_eyes(action: str):
+                        try:
+                            async with eye_lock:
+                                confirmed = await asyncio.to_thread(
+                                    send_eye_command, config.local_test.dualeye_port, action,
+                                )
+                        except (ImportError, OSError, ValueError):
+                            confirmed = False
+                        if not browser.closed:
+                            try:
+                                await browser.send_json({"type": "test.eyes", "action": action, "confirmed": confirmed})
+                            except ConnectionError:
+                                pass
+
                     async def from_voice():
                         nonlocal reply_ready
                         async for message in upstream:
@@ -514,6 +563,16 @@ def create_local_test_app(
                                 event = message.json()
                                 if event.get("type") == "pong":
                                     continue
+                                emotion = event.get("emotion")
+                                if (config.local_test.dualeye_port and event.get("type") == "llm"
+                                        and isinstance(emotion, str) and (action := browser_action(emotion))):
+                                    # Keep PCM forwarding independent of the USB acknowledgement.
+                                    if not eye_tasks:
+                                        task = asyncio.create_task(show_eyes(action))
+                                        eye_tasks.add(task)
+                                        task.add_done_callback(eye_tasks.discard)
+                                    else:
+                                        await browser.send_json({"type": "test.eyes", "action": action, "confirmed": False})
                                 if event.get("type") == "session" and event.get("state") == "idle":
                                     if continuous and awaiting_reply:
                                         reply_ready = True
@@ -529,12 +588,14 @@ def create_local_test_app(
                             if hello.get("features", {}).get("local_test_turn_events"):
                                 await upstream.send_json({"type": "ping"})
 
+                    eye_tasks: set[asyncio.Task] = set()
                     tasks = [asyncio.create_task(to_voice()), asyncio.create_task(from_voice()), asyncio.create_task(keepalive())]
                     try:
                         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                         for task in done:
                             task.result()
                     finally:
+                        tasks.extend(eye_tasks)
                         for task in tasks:
                             task.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
@@ -598,11 +659,30 @@ def create_local_test_app(
             return_exceptions=True,
         )
 
+    async def take_device_photo(request: web.Request) -> web.Response:
+        if (not _is_loopback(urlsplit(f"//{request.host}").hostname or "")
+                or request.headers.get("Origin") != f"{request.scheme}://{request.host}"):
+            return web.json_response({"detail": "请从本机测试页拍照。"}, status=403)
+        headers = {"Authorization": f"Bearer {config.admin_api.token}"} if config.admin_api.token else {}
+        session_id = quote(request.match_info["session_id"], safe="")
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=config.vision.timeout_seconds + 15)) as client:
+                async with client.post(f"{admin_url}/api/v1/sessions/{session_id}/photo", json={}, headers=headers) as response:
+                    if response.ok and response.content_type == "image/jpeg":
+                        return web.Response(body=await response.read(), content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+                    return web.json_response(
+                        {"detail": "板载拍照失败，请检查设备连接和摄像头工具状态。"},
+                        status=502 if response.ok else response.status,
+                    )
+        except (OSError, TimeoutError):
+            return web.json_response({"detail": "板载摄像头暂不可用。"}, status=502)
+
     app.router.add_get("/", index)
     app.router.add_get("/api/info", info)
     app.router.add_get("/api/health", health)
     app.router.add_get("/api/devices", devices)
     app.router.add_post("/api/devices/{session_id}/tools", read_device_tool)
+    app.router.add_post("/api/devices/{session_id}/photo", take_device_photo)
     app.router.add_get("/api/history", history)
     app.router.add_get("/ws", bridge)
     app.router.add_get("/camera-mcp", camera_bridge)

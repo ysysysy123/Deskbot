@@ -224,3 +224,19 @@ async def test_summary_backlog_is_batched_and_turn_context_is_bounded(tmp_path):
     context = await store.recall_for_turn("a", "", 10)
     assert context.summary == "second batch"
     assert [m.content for m in context.recent_messages] == [f"m{i}" for i in range(20, 30)]
+
+
+@pytest.mark.parametrize("query", ["请你帮我回忆一下之前提过的乌龙茶", "乌龙茶是我之前讲过的哪一种饮料"])
+async def test_long_query_uses_terms_from_both_ends_without_expanding_budget(tmp_path, query):
+    from voice_server.memory.sqlite import _memory_terms
+
+    store = SQLiteMemoryProvider(tmp_path / "memory.db")
+    await store.initialize()
+    target = await store.remember("d", "s", "user", "饮品选乌龙茶")
+    await store.remember("d", "s", "user", "晚饭吃面条")
+    last = await store.remember("d", "s", "user", "午后去散步")
+    await store.save_summary("d", "", last)
+    context = await store.recall_for_turn("d", query, 1)
+    assert [m.id for m in context.relevant_memories] == [target]
+    assert len(_memory_terms(query)) <= 8
+    await store.close()

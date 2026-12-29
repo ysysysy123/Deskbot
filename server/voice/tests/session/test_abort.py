@@ -431,3 +431,180 @@ async def test_manual_start_while_speaking_is_ignored():
 
     assert session.state is SessionState.SPEAKING
     await session.abort()
+
+
+async def test_realtime_vad_barge_in_during_speaking_interrupts_and_keeps_onset_audio():
+    frame_60ms = b"p" * 1_920
+
+    class SequencedLLM:
+        def __init__(self, replies: list[list[str]]) -> None:
+            self._replies = list(replies)
+
+        def stream(self, messages, *, max_tokens=None):
+            chunks = self._replies.pop(0)
+            return self._stream(chunks)
+
+        async def _stream(self, chunks: list[str]):
+            for chunk in chunks:
+                yield chunk
+
+    class FirstTurnPausedTTS:
+        def __init__(self) -> None:
+            self.gate = asyncio.Event()
+            self.cancelled = asyncio.Event()
+            self.texts: list[str] = []
+
+        async def synthesize(self, text: str):
+            self.texts.append(text)
+            yield b"pcm"
+            if len(self.texts) == 1:
+                try:
+                    await self.gate.wait()
+                except asyncio.CancelledError:
+                    self.cancelled.set()
+                    raise
+                yield b"pcm"
+
+    class PacketTransport(FakeTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.first_packet = asyncio.Event()
+
+        async def send_bytes(self, data: bytes) -> None:
+            await super().send_bytes(data)
+            self.first_packet.set()
+
+    class FrameCodec(FakeCodec):
+        def decode_input(self, packet: bytes) -> bytes:
+            self.inputs.append(packet)
+            return packet[:1] * 1_920
+
+    transport = PacketTransport()
+    memory = FakeMemory()
+    asr = SequencedASR(["讲个长故事", "二加三等于几"])
+    tts = FirstTurnPausedTTS()
+    vad = FakeVAD([
+        True, False, False,                # Turn 1: speech + 120 ms silence
+        True, True, True,                  # Barge-in during SPEAKING: 3 consecutive frames (180 ms)
+        False, False,                      # Trailing 120 ms silence submits Turn 2
+    ])
+    session = make_session(
+        asr=asr,
+        llm=SequencedLLM([["第一句很长的话。"], ["等于五。"]]),
+        tts=tts,
+        vad=vad,
+        memory=memory,
+        transport=transport,
+        codec=FrameCodec(decoded=frame_60ms, encoded={b"pcm": [b"opus"]}),
+        min_silence_duration_ms=120,
+        max_recording_bytes=1024,
+        max_recording_seconds=3.0,
+    )
+
+    await session.handle_message(ListenMessage("start", "realtime", None))
+    for packet in (b"1", b"0", b"0"):
+        await session.handle_audio(packet)
+    await asyncio.wait_for(transport.first_packet.wait(), 1.0)
+    assert session.state is SessionState.SPEAKING
+
+    # First two speech frames do not interrupt yet; third consecutive speech frame triggers barge-in.
+    await session.handle_audio(b"a")
+    assert session.state is SessionState.SPEAKING
+    await session.handle_audio(b"b")
+    assert session.state is SessionState.SPEAKING
+    await session.handle_audio(b"c")
+
+    assert tts.cancelled.is_set()
+    assert session.state is SessionState.LISTENING
+    assert session._listen_mode == "realtime"
+    assert session._heard_speech is True
+    assert tts_states(transport) == ["start", "sentence_start", "stop"]
+
+    # Finish the interrupting utterance with silence; onset frames a, b, c must reach ASR intact.
+    await session.handle_audio(b"s")
+    await session.handle_audio(b"t")
+    await session.wait_until_idle()
+
+    assert len(asr.inputs) == 2
+    assert asr.inputs[1][0] == b"a" * 1_920 + b"b" * 1_920 + b"c" * 1_920 + b"s" * 1_920 + b"t" * 1_920
+    assert tts.texts == ["第一句很长的话。", "等于五。"]
+    assert session.state is SessionState.LISTENING
+    assert session._listen_mode == "realtime"
+    assert any("本轮中断" in content for _, _, role, content in memory.saved if role == "assistant")
+    assert memory.saved[-1] == ("device-a", "s1", "assistant", "等于五。")
+    await session.close()
+
+
+async def test_realtime_brief_noise_during_speaking_does_not_barge_in():
+    frame_60ms = b"p" * 1_920
+    gate = asyncio.Event()
+    tts = FakeTTS({"reply.": [b"pcm"]}, gate=gate)
+    vad = FakeVAD([
+        True, False, False,                # Turn 1 triggers
+        True, True, False, True, True, False,  # Never 3 consecutive speech frames
+    ])
+    session = make_session(
+        asr=FakeASR("hello"),
+        llm=FakeLLM(["reply."]),
+        tts=tts,
+        vad=vad,
+        codec=FakeCodec(decoded=frame_60ms, encoded={b"pcm": [b"opus"]}),
+        min_silence_duration_ms=120,
+        max_recording_bytes=1024,
+        max_recording_seconds=3.0,
+    )
+
+    await session.handle_message(ListenMessage("start", "realtime", None))
+    for packet in (b"1", b"0", b"0"):
+        await session.handle_audio(packet)
+    await asyncio.wait_for(tts.started.wait(), 1.0)
+    assert session.state is SessionState.SPEAKING
+
+    for _ in range(6):
+        await session.handle_audio(b"noise")
+
+    assert session.state is SessionState.SPEAKING
+    assert not tts.cancelled.is_set()
+    gate.set()
+    await session.wait_until_idle()
+    assert session.state is SessionState.LISTENING
+    await session.close()
+
+
+@pytest.mark.parametrize("mode", ["auto", "manual"])
+async def test_non_realtime_audio_during_speaking_is_ignored_without_vad(mode: str):
+    frame_60ms = b"p" * 1_920
+    gate = asyncio.Event()
+    tts = FakeTTS({"reply.": [b"pcm"]}, gate=gate)
+    vad = FakeVAD([True, False, False, True, True, True, True])
+    session = make_session(
+        asr=FakeASR("hello"),
+        llm=FakeLLM(["reply."]),
+        tts=tts,
+        vad=vad,
+        codec=FakeCodec(decoded=frame_60ms, encoded={b"pcm": [b"opus"]}),
+        min_silence_duration_ms=120,
+        max_recording_bytes=1024,
+        max_recording_seconds=3.0,
+    )
+
+    await session.handle_message(ListenMessage("start", mode, None))
+    if mode == "manual":
+        await session.handle_audio(b"input")
+        await session.handle_message(ListenMessage("stop", "manual", None))
+    else:
+        for packet in (b"1", b"0", b"0"):
+            await session.handle_audio(packet)
+    await asyncio.wait_for(tts.started.wait(), 1.0)
+    assert session.state is SessionState.SPEAKING
+    vad_calls_before = len(vad.inputs)
+
+    for _ in range(4):
+        await session.handle_audio(b"echo")
+
+    assert session.state is SessionState.SPEAKING
+    assert not tts.cancelled.is_set()
+    assert len(vad.inputs) == vad_calls_before
+    gate.set()
+    await session.wait_until_idle()
+    await session.close()

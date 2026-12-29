@@ -11,12 +11,25 @@ from typing import Any
 
 from voice_server.audio.sentences import SentenceBuffer
 from voice_server.compat import wait_for
+from voice_server.expressions import eye_command, reply_emotion
 from voice_server.dialogue import DEFAULT_SYSTEM_PROMPT, DialogueBackend, LLMDialogueBackend, TurnRequest
 from voice_server.protocol.messages import AbortMessage, ListenMessage, make_llm, make_stt, make_tts
 from voice_server.protocol.state import SessionState, SessionStateMachine
 
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def public_timings(metrics: dict[str, Any]) -> dict[str, Any]:
+    """Keep numeric timings and stage names, never transcripts or tool/provider errors."""
+    record = {key: value for key, value in metrics.items()
+              if isinstance(value, (int, float)) or key in {"status", "error_stage"}}
+    if metrics.get("tool_calls"):
+        record["tool_calls"] = [
+            {key: call[key] for key in ("status", "duration_ms") if key in call}
+            for call in metrics["tool_calls"]
+        ]
+    return record
 
 
 class SessionLimitError(ValueError):
@@ -28,6 +41,50 @@ class _SentSegment:
     text: str
     packets: int = 0
     complete: bool = False
+
+
+class _AudioPacer:
+    """Ramp up gently to stay inside ESP32's 3-slot Wi-Fi RX window, then pace at exact frame deadlines."""
+
+    def __init__(
+        self,
+        interval_s: float,
+        *,
+        prebuffer_packets: int = 12,
+        prebuffer_interval_s: float | None = None,
+    ) -> None:
+        self._interval_s = max(0.0, interval_s)
+        self._prebuffer = max(0, prebuffer_packets)
+        self._prebuffer_interval_s = (
+            max(0.0, prebuffer_interval_s)
+            if prebuffer_interval_s is not None
+            else self._interval_s / 3.0
+        )
+        self._sent = 0
+        self._next_send_at: float | None = None
+
+    async def pace_after_send(self) -> None:
+        if not self._interval_s:
+            return
+        now = time.monotonic()
+        self._sent += 1
+        step = self._prebuffer_interval_s if self._sent <= self._prebuffer else self._interval_s
+        if self._next_send_at is None:
+            self._next_send_at = now
+        elif now - self._next_send_at > self._interval_s * 2:
+            # Re-anchor after an upstream stall and refill gently without bursting.
+            gain_per_packet = self._interval_s - self._prebuffer_interval_s
+            if self._prebuffer > 0 and gain_per_packet > 0:
+                refill = min(self._prebuffer, max(1, round((now - self._next_send_at) / gain_per_packet)))
+                self._sent = self._prebuffer - refill + 1
+                step = self._prebuffer_interval_s
+            else:
+                step = self._interval_s
+            self._next_send_at = now
+        self._next_send_at += step
+        delay = self._next_send_at - now
+        if delay > 0:
+            await asyncio.sleep(delay)
 
 
 def extract_music_query(text: str) -> str | None:
@@ -81,6 +138,9 @@ class VoiceSession:
         local_test_turn_events: bool = False,
         audio_packet_interval_s: float = 0.0,
         device_mcp: Any | None = None,
+        barge_in_frames: int = 3,
+        connect_greeting: str = "",
+        greeting_audio_cache: dict[str, tuple[bytes, ...]] | None = None,
     ) -> None:
         self.device_id = device_id
         self.session_id = session_id
@@ -119,10 +179,19 @@ class VoiceSession:
         self._listen_mode: str | None = None
         self._heard_speech = False
         self._silence_ms = 0.0
+        self._barge_in_frames_required = max(1, barge_in_frames)
+        self._barge_in_pcm = bytearray()
+        self._barge_in_bytes = 0
+        self._barge_in_seconds = 0.0
+        self._barge_in_frames = 0
+        self._connect_greeting = connect_greeting.strip()
+        self._connect_greeting_sent = False
+        self._greeting_audio_cache = greeting_audio_cache
         self._pipeline_task: asyncio.Task[None] | None = None
         self._tts_started = False
         self._turn_generation = 0
         self._closed = False
+        self._ending_speech = False
         self.last_turn: dict[str, Any] | None = None
         self._turn_started_at = 0.0
 
@@ -142,6 +211,12 @@ class VoiceSession:
             await self.handle_text(message.text)
             return
         if message.state == "start":
+            # A client can start its next turn as soon as tts.stop arrives,
+            # while the previous pipeline is still committing the reply.
+            if self._ending_speech:
+                await self.wait_until_idle()
+                if self._closed:
+                    return
             if message.mode == "manual":
                 if self.state is SessionState.IDLE:
                     await self._prepare_turn(message.mode)
@@ -152,6 +227,15 @@ class VoiceSession:
                 await self.abort()
                 if not self._closed:
                     await self._prepare_turn(message.mode)
+                    if (
+                        self._connect_greeting
+                        and not self._connect_greeting_sent
+                        and not self._local_test_turn_events
+                        and not self._closed
+                        and self.state is SessionState.LISTENING
+                    ):
+                        self._connect_greeting_sent = True
+                        self._start_announcement(self._connect_greeting)
         elif message.state == "stop" and self.state is SessionState.LISTENING:
             self._start_pipeline()
 
@@ -159,6 +243,7 @@ class VoiceSession:
         """Use the same dialogue/audio pipeline for wake-word or text input."""
         if self._closed or not text.strip():
             return
+        self._connect_greeting_sent = True
         self._memory.activity(self.device_id)
         await self.abort()
         if self._closed:
@@ -170,7 +255,12 @@ class VoiceSession:
         )
 
     async def handle_audio(self, packet: bytes) -> None:
-        if self._closed or self.state is not SessionState.LISTENING:
+        if self._closed:
+            return
+        if self.state is SessionState.SPEAKING and self._listen_mode == "realtime":
+            await self._handle_realtime_barge_in(packet)
+            return
+        if self.state is not SessionState.LISTENING:
             return
         generation = self._turn_generation
         if len(packet) > self._max_binary_bytes:
@@ -271,6 +361,7 @@ class VoiceSession:
             metrics["input_text"] = text
             # Local ASR may return only punctuation for background noise.
             if not text or (transcript is None and not any(char.isalnum() for char in text)):
+                metrics["status"] = "no_input"
                 return
             if not await self._send_json(generation, make_stt(self.session_id, text)):
                 return
@@ -287,7 +378,7 @@ class VoiceSession:
             music_query = extract_music_query(text)
             if music_query is not None and self._music is not None:
                 stage = "music"
-                _LOGGER.info("Music request from %s: %s", self.device_id, music_query)
+                _LOGGER.info("Music request: session=%s", self.session_id)
                 track = await wait_for(
                     self._music.search(music_query), self._music_search_timeout_s
                 )
@@ -317,13 +408,21 @@ class VoiceSession:
                 metrics,
             )
             stage = "dialogue"
-            async with aclosing(self._response_audio(request, assistant_chunks, generation, direct_text=memory_reply)) as responses:
+            expression = eye_command(text) if memory_reply is None else None
+            direct_reply = memory_reply
+            if expression:
+                # Dispatch before synthesis, including when the model or TTS is unavailable.
+                if not await self._send_json(generation, make_llm(self.session_id, "👀", expression)):
+                    return
+                direct_reply = "看我的眼睛。"
+            pacer = _AudioPacer(self._audio_packet_interval_s)
+            async with aclosing(self._response_audio(request, assistant_chunks, generation, direct_text=direct_reply)) as responses:
                 async for sentence, audio in responses:
                     stage = "tts"
                     tts_started_at = time.monotonic()
                     try:
-                        tts_started = await self._speak_sentence(sentence, tts_started, generation, display=True, audio=audio,
-                                                                 sent_segments=sent_segments)
+                        tts_started = await self._speak_sentence(sentence, tts_started, generation, display=not expression, audio=audio,
+                                                                 sent_segments=sent_segments, pacer=pacer)
                     except Exception:
                         tts_failed = True
                         raise
@@ -351,7 +450,8 @@ class VoiceSession:
             raise
         except Exception as error:
             metrics.update(status="error", error_stage=stage, error=type(error).__name__)
-            _LOGGER.exception("Voice turn failed: session=%s turn=%s stage=%s", self.session_id, generation, stage)
+            _LOGGER.error("Voice turn failed: session=%s turn=%s stage=%s error=%s",
+                          self.session_id, generation, stage, type(error).__name__)
             if not tts_failed and self._is_current(generation):
                 try:
                     if self.state is SessionState.RECOGNIZING:
@@ -391,7 +491,7 @@ class VoiceSession:
                 else:
                     metrics["status"] = "success"
             _LOGGER.info("Voice turn timings: session=%s turn=%s metrics=%s", self.session_id, generation,
-                         {key: value for key, value in metrics.items() if key != "input_text"})
+                         public_timings(metrics))
             if self._tts_started and self._is_current(generation):
                 try:
                     await self._send_json(generation, make_tts(self.session_id, "stop"))
@@ -399,6 +499,7 @@ class VoiceSession:
                     pass
                 else:
                     self._tts_started = False
+            self._ending_speech = False
             if self._is_current(generation):
                 self._state_machine.abort()
                 self._clear_recording()
@@ -510,38 +611,73 @@ class VoiceSession:
             await asyncio.gather(producer, return_exceptions=True)
 
     async def _response_audio(self, request: TurnRequest, chunks: list[str], generation: int, *, direct_text: str | None = None):
-        # Synthesize ahead of paced playback, including across sentence boundaries.
-        # At most ~6 seconds of 24 kHz PCM are queued; only one TTS request runs at a time.
-        queue: asyncio.Queue[str | bytes | Exception | None] = asyncio.Queue(100)
+        # Synthesize up to two sentences in parallel while yielding audio strictly in order,
+        # preventing multi-second inter-sentence pauses on short replies or Edge TTS retries.
+        max_parallel = min(2, max(1, self._sentence_queue_size))
+        pending: asyncio.Queue[tuple[str, asyncio.Queue[bytes | Exception | None]] | Exception | None] = (
+            asyncio.Queue(max_parallel)
+        )
+        synth_tasks: set[asyncio.Task[None]] = set()
+        semaphore = asyncio.Semaphore(max_parallel)
+
+        async def synth_one(sentence: str, out: asyncio.Queue[bytes | Exception | None]) -> None:
+            try:
+                if not self._is_current(generation):
+                    return
+                if request.diagnostics is not None:
+                    request.diagnostics.setdefault("first_tts_request_ms", self._turn_elapsed_ms())
+                    request.diagnostics["tts_requests"] = request.diagnostics.get("tts_requests", 0) + 1
+                async with aclosing(self._tts.synthesize(sentence).__aiter__()) as audio:
+                    while self._is_current(generation):
+                        try:
+                            pcm = await wait_for(anext(audio), self._tts_timeout_s)
+                        except StopAsyncIteration:
+                            break
+                        if pcm and request.diagnostics is not None:
+                            request.diagnostics.setdefault("first_pcm_ms", self._turn_elapsed_ms())
+                            request.diagnostics["pcm_bytes"] = request.diagnostics.get("pcm_bytes", 0) + len(pcm)
+                        for offset in range(0, len(pcm), 2880):
+                            await out.put(pcm[offset:offset + 2880])
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                await out.put(error)
+            else:
+                await out.put(None)
+            finally:
+                semaphore.release()
 
         async def produce() -> None:
             try:
                 async with aclosing(self._response_sentences(request, chunks, generation, direct_text=direct_text)) as sentences:
-                    async for sentence in sentences:
-                        await queue.put(sentence)
-                        if request.diagnostics is not None:
-                            request.diagnostics.setdefault("first_tts_request_ms", self._turn_elapsed_ms())
-                            request.diagnostics["tts_requests"] = request.diagnostics.get("tts_requests", 0) + 1
-                        async with aclosing(self._tts.synthesize(sentence).__aiter__()) as audio:
-                            while self._is_current(generation):
-                                try:
-                                    pcm = await wait_for(anext(audio), self._tts_timeout_s)
-                                except StopAsyncIteration:
-                                    break
-                                if pcm and request.diagnostics is not None:
-                                    request.diagnostics.setdefault("first_pcm_ms", self._turn_elapsed_ms())
-                                    request.diagnostics["pcm_bytes"] = request.diagnostics.get("pcm_bytes", 0) + len(pcm)
-                                for offset in range(0, len(pcm), 2880):
-                                    await queue.put(pcm[offset:offset + 2880])
-                        await queue.put(None)  # End of this sentence's audio.
+                    iterator = sentences.__aiter__()
+                    while True:
+                        await semaphore.acquire()
+                        try:
+                            sentence = await anext(iterator)
+                        except StopAsyncIteration:
+                            semaphore.release()
+                            break
+                        except BaseException:
+                            semaphore.release()
+                            raise
+                        try:
+                            out: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(100)
+                            task = asyncio.create_task(synth_one(sentence, out))
+                            synth_tasks.add(task)
+                            task.add_done_callback(synth_tasks.discard)
+                        except BaseException:
+                            semaphore.release()
+                            raise
+                        await pending.put((sentence, out))
             except Exception as error:
-                await queue.put(error)
+                await pending.put(error)
             else:
-                await queue.put(None)  # End of the response.
+                await pending.put(None)
 
-        async def sentence_audio():
+        async def sentence_audio(out: asyncio.Queue[bytes | Exception | None]):
             while True:
-                item = await queue.get()
+                item = await out.get()
                 if item is None:
                     return
                 if isinstance(item, Exception):
@@ -551,25 +687,31 @@ class VoiceSession:
         producer = asyncio.create_task(produce())
         try:
             while True:
-                sentence = await queue.get()
-                if sentence is None:
+                item = await pending.get()
+                if item is None:
                     return
-                if isinstance(sentence, Exception):
-                    raise sentence
-                async with aclosing(sentence_audio()) as audio:
+                if isinstance(item, Exception):
+                    raise item
+                sentence, out = item
+                async with aclosing(sentence_audio(out)) as audio:
                     yield sentence, audio
         finally:
             producer.cancel()
-            await asyncio.gather(producer, return_exceptions=True)
+            for task in tuple(synth_tasks):
+                task.cancel()
+            await asyncio.gather(producer, *tuple(synth_tasks), return_exceptions=True)
 
     async def _speak_sentence(self, sentence: str, started: bool, generation: int, *, display: bool, audio=None,
-                              sent_segments: list[_SentSegment] | None = None) -> bool:
+                              sent_segments: list[_SentSegment] | None = None,
+                              pacer: _AudioPacer | None = None) -> bool:
         if not self._is_current(generation):
             return started
         if not started:
             if self.state is not SessionState.SPEAKING:
                 self._state_machine.transition(SessionState.SPEAKING)
-            if display and not await self._send_json(generation, make_llm(self.session_id, "\U0001f642", "happy")):
+                self._reset_vad()
+                self._clear_barge_in()
+            if display and not await self._send_json(generation, make_llm(self.session_id, *reply_emotion(sentence))):
                 return started
             self._tts_started = True
             if not await self._send_json(generation, make_tts(self.session_id, "start")):
@@ -581,6 +723,7 @@ class VoiceSession:
         segment = _SentSegment(sentence)
         if sent_segments is not None:
             sent_segments.append(segment)
+        active_pacer = pacer if pacer is not None else _AudioPacer(self._audio_packet_interval_s)
         source = audio if audio is not None else self._tts.synthesize(sentence).__aiter__()
         async with aclosing(source) as iterator:
             while True:
@@ -599,8 +742,7 @@ class VoiceSession:
                         self.last_turn["audio_packets"] = self.last_turn.get("audio_packets", 0) + 1
                         self.last_turn["audio_bytes"] = self.last_turn.get("audio_bytes", 0) + len(packet)
                         self.last_turn["output_audio_ms"] = self.last_turn["audio_packets"] * 60
-                    if self._audio_packet_interval_s:
-                        await asyncio.sleep(self._audio_packet_interval_s)
+                    await active_pacer.pace_after_send()
         if sent_packets == 0:
             raise RuntimeError("TTS produced no audio packets")
         segment.complete = True
@@ -611,6 +753,8 @@ class VoiceSession:
             return
         self._state_machine.transition(SessionState.THINKING)
         self._state_machine.transition(SessionState.SPEAKING)
+        self._reset_vad()
+        self._clear_barge_in()
         if not await self._send_json(generation, make_llm(self.session_id, track.title, "relaxed")):
             return
         if not await self._send_json(generation, make_tts(self.session_id, "start")):
@@ -622,6 +766,7 @@ class VoiceSession:
             return
 
         sent_packets = 0
+        pacer = _AudioPacer(self._audio_packet_interval_s)
         async for pcm in self._music.stream_pcm(track):
             if not self._is_current(generation):
                 return
@@ -629,8 +774,7 @@ class VoiceSession:
                 if not await self._send_bytes(generation, packet):
                     return
                 sent_packets += 1
-                if self._audio_packet_interval_s:
-                    await asyncio.sleep(self._audio_packet_interval_s)
+                await pacer.pace_after_send()
         if sent_packets == 0:
             raise RuntimeError("Music provider produced no audio")
         if await self._send_json(generation, make_tts(self.session_id, "stop")):
@@ -661,6 +805,67 @@ class VoiceSession:
         except Exception:
             _LOGGER.debug("Unable to stop cancelled device motion: session=%s", self.session_id, exc_info=True)
 
+    async def _handle_realtime_barge_in(self, packet: bytes) -> None:
+        generation = self._turn_generation
+        if len(packet) > self._max_binary_bytes:
+            raise SessionLimitError("audio packet exceeds limit")
+        pcm = self._codec.decode_input(packet)
+        duration = len(pcm) / (16_000 * 2)
+        is_speech = await self._vad.is_speech(pcm, 16_000)
+        if (
+            not self._is_current(generation)
+            or self.state is not SessionState.SPEAKING
+            or self._listen_mode != "realtime"
+        ):
+            self._clear_barge_in()
+            return
+        if not is_speech:
+            self._clear_barge_in()
+            return
+        self._barge_in_pcm.extend(pcm)
+        self._barge_in_bytes += len(packet)
+        self._barge_in_seconds += duration
+        self._barge_in_frames += 1
+        if self._barge_in_frames < self._barge_in_frames_required:
+            return
+        barge_in_pcm = bytes(self._barge_in_pcm)
+        barge_in_bytes = self._barge_in_bytes
+        barge_in_seconds = self._barge_in_seconds
+        self._clear_barge_in()
+        _LOGGER.info("Realtime VAD barge-in detected: session=%s turn=%s", self.session_id, generation)
+        await self.abort()
+        if self._closed or self.state is not SessionState.IDLE:
+            return
+        await self._prepare_turn("realtime")
+        if self._closed or self.state is not SessionState.LISTENING:
+            return
+        self._memory.activity(self.device_id)
+        if barge_in_bytes > self._max_recording_bytes:
+            raise SessionLimitError("recording exceeds byte limit")
+        at_limit = barge_in_seconds >= self._max_recording_seconds
+        if at_limit:
+            max_pcm_bytes = max(0, int(self._max_recording_seconds * 16_000)) * 2
+            barge_in_pcm = barge_in_pcm[:max_pcm_bytes]
+            barge_in_seconds = len(barge_in_pcm) / 32_000
+        self._pcm.extend(barge_in_pcm)
+        self._recording_bytes = barge_in_bytes
+        self._recording_seconds = barge_in_seconds
+        self._heard_speech = True
+        self._silence_ms = 0.0
+        if at_limit:
+            self._start_pipeline()
+
+    def _clear_barge_in(self) -> None:
+        self._barge_in_pcm.clear()
+        self._barge_in_bytes = 0
+        self._barge_in_seconds = 0.0
+        self._barge_in_frames = 0
+
+    def _reset_vad(self) -> None:
+        reset = getattr(self._vad, "reset", None)
+        if callable(reset):
+            reset()
+
     def _clear_recording(self) -> None:
         self._pcm.clear()
         self._pre_roll.clear()
@@ -669,10 +874,78 @@ class VoiceSession:
         self._listen_mode = None
         self._heard_speech = False
         self._silence_ms = 0.0
+        self._clear_barge_in()
 
     def _start_pipeline(self) -> None:
         self._state_machine.transition(SessionState.RECOGNIZING)
         self._pipeline_task = asyncio.create_task(self._run_pipeline(bytes(self._pcm), self._turn_generation))
+
+    def _start_announcement(self, text: str) -> None:
+        self._state_machine.transition(SessionState.RECOGNIZING)
+        self._state_machine.transition(SessionState.THINKING)
+        self._pipeline_task = asyncio.create_task(self._run_announcement(text, self._turn_generation))
+
+    async def _announcement_audio(self, text: str, generation: int):
+        cached = self._greeting_audio_cache.get(text) if self._greeting_audio_cache is not None else None
+        if cached is not None:
+            for chunk in cached:
+                yield chunk
+            return
+        collected: list[bytes] = []
+        async with aclosing(self._tts.synthesize(text).__aiter__()) as stream:
+            while self._is_current(generation):
+                try:
+                    pcm = await wait_for(anext(stream), self._tts_timeout_s)
+                except StopAsyncIteration:
+                    break
+                if pcm:
+                    collected.append(pcm)
+                    yield pcm
+        if collected and self._is_current(generation) and self._greeting_audio_cache is not None:
+            self._greeting_audio_cache[text] = tuple(collected)
+
+    async def _run_announcement(self, text: str, generation: int) -> None:
+        tts_started = False
+        turn_mode = self._listen_mode
+        try:
+            pacer = _AudioPacer(self._audio_packet_interval_s)
+            async with aclosing(self._announcement_audio(text, generation)) as audio:
+                tts_started = await self._speak_sentence(
+                    text,
+                    False,
+                    generation,
+                    display=True,
+                    audio=audio,
+                    pacer=pacer,
+                )
+            if tts_started and self._is_current(generation):
+                if await self._send_json(generation, make_tts(self.session_id, "stop")):
+                    self._tts_started = False
+                    tts_started = False
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            _LOGGER.warning(
+                "Connect greeting failed: session=%s turn=%s error=%s",
+                self.session_id,
+                generation,
+                type(error).__name__,
+            )
+        finally:
+            if self._tts_started and self._is_current(generation):
+                try:
+                    await self._send_json(generation, make_tts(self.session_id, "stop"))
+                except Exception:
+                    pass
+                else:
+                    self._tts_started = False
+            self._ending_speech = False
+            if self._is_current(generation):
+                self._state_machine.abort()
+                self._clear_recording()
+                if turn_mode in {"auto", "realtime"} and not self._closed:
+                    self._listen_mode = turn_mode
+                    self._state_machine.transition(SessionState.LISTENING)
 
     def _open_turn(self, mode: str) -> None:
         assert not self._tts_started
@@ -701,6 +974,8 @@ class VoiceSession:
     async def _send_json(self, generation: int, message: dict[str, object]) -> bool:
         if not self._is_current(generation):
             return False
+        if message.get("type") == "tts" and message.get("state") == "stop":
+            self._ending_speech = asyncio.current_task() is self._pipeline_task
         if message.get("type") == "tts" and message.get("state") == "start":
             message = {**message, "turn_id": f"{self.session_id}:{generation}"}
         await self._transport.send_json(message)

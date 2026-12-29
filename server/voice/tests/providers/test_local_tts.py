@@ -71,3 +71,49 @@ async def test_local_command_tts_rejects_empty_output():
 def test_local_command_tts_validates_command():
     with pytest.raises(ValueError):
         LocalCommandTTSProvider(" ")
+
+
+async def test_short_pipe_reads_only_pad_at_end_of_utterance():
+    from voice_server.audio.opus import OpusCodec
+
+    process = _Process((bytes(1441), bytes(1439), bytes(100), bytes(110)))
+
+    async def factory(*args, **kwargs):
+        return process
+
+    provider = LocalCommandTTSProvider("local-tts", subprocess_factory=factory)
+    chunks = [chunk async for chunk in provider.synthesize("你好")]
+    assert [len(chunk) for chunk in chunks] == [2880, 210]
+    codec = OpusCodec()
+    assert sum(len(codec.encode_output(chunk)) for chunk in chunks) == 2
+
+
+async def test_local_tts_noisy_child_does_not_stall_pcm():
+    import asyncio
+    import shlex
+    import sys
+
+    code = "import sys; sys.stdin.read(); sys.stderr.write('x'*500000); sys.stdout.buffer.write(bytes(2880))"
+    provider = LocalCommandTTSProvider(shlex.join([sys.executable, "-c", code]))
+    async def collect():
+        return [chunk async for chunk in provider.synthesize("测试")]
+    assert await asyncio.wait_for(collect(), 3) == [bytes(2880)]
+
+
+async def test_local_tts_closing_output_stream_reaps_child():
+    import asyncio
+    import shlex
+    import sys
+
+    children = []
+    async def spawn(*args, **kwargs):
+        proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+        children.append(proc)
+        return proc
+
+    code = "import sys,time; sys.stdin.read(); sys.stdout.buffer.write(bytes(500000)); time.sleep(10)"
+    provider = LocalCommandTTSProvider(shlex.join([sys.executable, "-c", code]), subprocess_factory=spawn)
+    audio = provider.synthesize("测试")
+    await asyncio.wait_for(anext(audio), 3)
+    await asyncio.wait_for(audio.aclose(), 3)
+    assert children[0].returncode is not None

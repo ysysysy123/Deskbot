@@ -101,7 +101,7 @@ test('device cards distinguish voice connection, MCP initialization, failures an
 
 test('device turn timing shows server measurements and leaves missing audio unset', () => {
   const ui = page();
-  ui.run(`renderDevices({sessions:[{device_id:'device-a',session_id:'a',last_turn:{status:'error',asr_ms:175,memory_ms:6,first_text_ms:2500,first_sentence_ms:2600,first_tts_request_ms:2601,first_audio_ms:null,total_ms:8100,error_stage:'tts',error:'合成超时'}}]});`);
+  ui.run(`renderDevices({sessions:[{device_id:'device-a',session_id:'a',last_turn:{status:'error',asr_ms:175,memory_ms:6,tool_discovery_ms:5,model_first_delta_ms:400,speech_hold_ms:0,first_text_ms:2500,first_sentence_ms:2600,first_tts_request_ms:2601,first_audio_ms:null,total_ms:8100,error_stage:'tts',error:'合成超时'}}]});`);
   const card = ui.elements.get('device-list').children[0];
   const metrics = card.children.find(child => child.className === 'device-turn').children[1];
   assert.match(textOf(card), /最近一轮 · 失败/);
@@ -113,6 +113,7 @@ test('device turn timing shows server measurements and leaves missing audio unse
   assert.match(textOf(metrics.children[5]), /首段合成音频\n—/);
   assert.match(textOf(metrics.children[6]), /首段语音发出\n—/);
   assert.match(textOf(metrics.children[7]), /总耗时\n8.10 s/);
+  assert.match(textOf(card), /工具查询 5 ms · 模型首字 400 ms · 文字暂存 0 ms/);
   assert.match(textOf(card), /语音合成：合成超时/);
 });
 

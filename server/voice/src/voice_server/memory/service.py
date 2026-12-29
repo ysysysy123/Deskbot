@@ -170,8 +170,8 @@ class MemoryService:
                 else:
                     await self._store.save_consolidation(device_id, summary, batch.through_message_id, updates)
                 return updates
-        except Exception:
-            _LOGGER.exception("Memory summary failed for device %s", device_id)
+        except Exception as error:
+            _LOGGER.error("Memory summary failed: %s", type(error).__name__)
 
     async def _close_all(self) -> None:
         for handle in self._idle_handles.values():

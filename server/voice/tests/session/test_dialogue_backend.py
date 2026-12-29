@@ -96,7 +96,8 @@ async def test_failed_asr_logs_stage_and_recovers_for_next_turn(caplog):
     await session.handle_audio(b"input")
     await session.handle_message(parse_client_message('{"type":"listen","state":"stop"}'))
     await session.wait_until_idle()
-    assert "stage=asr" in caplog.text and "model unavailable" in caplog.text
+    assert "stage=asr" in caplog.text and "RuntimeError" in caplog.text
+    assert "model unavailable" not in caplog.text
     assert session.state is SessionState.IDLE
 
 
@@ -190,3 +191,29 @@ async def test_prefetched_tts_failure_is_reported_after_previous_audio():
     assert [data for kind, data in session._transport.events if kind == "bytes"] == [b"opus"]
     assert session.last_turn["status"] == "error"
     assert session.last_turn["error_stage"] == "tts"
+
+
+async def test_two_sentences_synthesize_in_parallel_and_deliver_in_order():
+    """Would fail if sentence 2 waited for sentence 1 synthesis to finish before starting."""
+    both_started = asyncio.Event()
+    started = set()
+
+    class ParallelTTS:
+        async def synthesize(self, text):
+            started.add(text)
+            if len(started) == 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), 1)
+            yield b"pcm-1" if text == "第一句。" else b"pcm-2"
+
+    session = make_session(
+        llm=FakeLLM(["第一句。第二句。"]),
+        tts=ParallelTTS(),
+        codec=FakeCodec(encoded={b"pcm-1": [b"opus-1"], b"pcm-2": [b"opus-2"]}),
+        sentence_queue_size=2,
+        tts_timeout_s=2,
+    )
+    await session.handle_text("你好")
+    await session.wait_until_idle()
+    assert [data for kind, data in session._transport.events if kind == "bytes"] == [b"opus-1", b"opus-2"]
+    assert session.last_turn["status"] == "success"

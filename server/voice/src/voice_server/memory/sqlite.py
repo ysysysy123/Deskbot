@@ -199,7 +199,7 @@ class SQLiteMemoryProvider:
                 ).fetchone()[0]
                 limit = min(max(recent_limit, pending), self._context_limit)
                 if pending > self._context_limit:
-                    _LOGGER.warning("Unsummarized context truncated: device=%s messages=%s limit=%s", device_id, pending, self._context_limit)
+                    _LOGGER.warning("Unsummarized context truncated: messages=%s limit=%s", pending, self._context_limit)
             rows = connection.execute(
                 """
                 SELECT id, device_id, session_id, role, content, created_at
@@ -511,7 +511,8 @@ def _memory_terms(query: str) -> list[str]:
     for token in re.findall(r"[A-Za-z0-9_]{2,}", normalized):
         terms.append(token)
     unique = list(dict.fromkeys(terms))
-    return unique[:8]
+    # Preserve the full question and sample both ends within the same SQL budget.
+    return unique if len(unique) <= 8 else unique[:4] + unique[-4:]
 
 
 def _without_topics(summary: str, keywords: list[str]) -> str:

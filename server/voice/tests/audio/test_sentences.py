@@ -49,3 +49,10 @@ def test_only_first_clause_uses_short_comma_boundary():
     buffer = SentenceBuffer(first_clause_chars=6)
     assert buffer.feed("好的，我先给你讲一个例子，后面继续，") == ["好的，我先给你讲一个例子，"]
     assert buffer.feed("最后总结。") == ["后面继续，最后总结。"]
+
+
+def test_skips_punctuation_only_fragments():
+    """Would fail if standalone punctuation segments reached Edge TTS and triggered NoAudioReceived."""
+    buffer = SentenceBuffer()
+    assert buffer.feed("太好了！！\n...") == ["太好了！"]
+    assert buffer.flush() == []
