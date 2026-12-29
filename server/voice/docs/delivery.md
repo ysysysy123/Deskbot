@@ -36,8 +36,9 @@
 | V13 独立进程恢复 | P1 V12 | 隔离 CLI 正常退出后复用端口、恢复十轮记录并再完成一轮 | 已验证 |
 | 实机媒体测试台 | P1 V12 | 唤醒 ESP32 后在设备卡查看识别结果并拍摄板载照片 | 模拟已验证，实机待验收 |
 | DualEye 语音表情 | 语音与立创板 | 语音或文字输入“你好，眨一下眼睛”，应发出独立眨眼指令，不调用相机或运动 | 本地合成语音、浏览器链路及双目 UART 回执通过，板载麦克风待现场验证 |
-| Edge TTS 首包前重试 | P0 实机缺陷 | 首字节产出前遇上游 `NoAudioReceived` / 断连可按 `tts.max_retries` 重试，跳过纯标点分句，不重复播音、不吞打断取消 | 离线与实网 5/5 已验证，实机连续对话待复核 |
-| H 实机与换人签收 | 发布必需 V13 | 10 轮、30 个首声样本、插话与断网、换人演示 30 分钟、团队评审 | 待授权 |
+| Edge TTS 首包前重试 | P0 实机缺陷 | 首字节产出前遇上游 `NoAudioReceived` / 断连可按 `tts.max_retries` 重试，跳过纯标点分句，不重复播音、不吞打断取消 | 已验证（离线、实网 5/5 及实机连续多轮通过） |
+| 实机语音流畅度、插话与连入提示 | P0 实机缺陷 | `realtime` 播放中服务端 VAD 插话、2 路并行预合成、480 ms 温和预热、关闭 WS 压缩、可配置连入播报「已连接」及视觉口语/拍照修复 | 服务端已验证（521/16/8），板端蓝牙共存与固件 RX 缓冲待后续刷机治本 |
+| H 实机与换人签收 | 发布必需 V13 | 10 轮、30 个首声样本、插话与断网、换人演示 30 分钟、团队评审 | 精简实机主链路已通，正式发布鉴权与固件治本待排期 |
 
 ## DualEye 联调记录
 
@@ -181,4 +182,36 @@
 
 - 2026-12-28 实机无线重传对照与服务端基线收敛。6 轮实机 `ss -tinp` 对照确认：`realtime` 全双工下重传 37.7%，双击 `BOOT` 切 `auto` 半双工后重传降为 11.5%–27.7%（仍存在 304 ms 级 RTO 超时）。将预热缩减为 `6 × 40 ms`（仅 120 ms 缓冲）会导致每次 304 ms RTO 必播空，且 `VOIP 16 kbps` 压损女声引起发虚重影。现保留 `websockets.serve(..., compression=None)`，将 `OpusCodec` 恢复为原版默认 `APPLICATION_AUDIO`，并将 `_AudioPacer` 恢复为 `12 × 20 ms`（480 ms 抗超时缓冲）；确认剩余丢包根因在 2.4 GHz 无线空口与固件 `sdkconfig.defaults.esp32s3` 过小的 Wi-Fi RX 缓冲（`3/6/3`、未开 `LWIP_TCP_SACK_OUT`），留待换干净无线环境或重刷固件治本。全套回归 Python 517/517、浏览器 16/16、启动器 8/8 通过。
 
-- 2026-12-29 设备连入语音提示（`tts.connect_greeting`）。新增可配置项 `tts.connect_greeting`（默认空，支持 `VOICE_TTS_CONNECT_GREETING` 覆盖），在实机建连后的首个 `auto`/`realtime` `listen.start` 播报并显示提示语（如「已连接」），不写入对话记忆、不调用 ASR/LLM，并在进程内缓存合成 PCM 供重连秒播；跳过 `--probe`、浏览器测试台与 `manual` 按住说话模式，TTS 异常时静默恢复监听。新增 4 条回归用例，全套 Python 521/521、浏览器 16/16、启动器 8/8 通过。
+- 2026-12-29 设备连入语音提示（`tts.connect_greeting`）。新增可配置项 `tts.connect_greeting`（默认空，支持 `VOICE_TTS_CONNECT_GREETING` 覆盖），在实机建连后的首个 `auto`/`realtime` `listen.start` 播报并显示提示语（如「已连接」），不写入对话记忆、不调用 ASR/LLM，并在进程内缓存合成 PCM 供重连秒播；跳过 `--probe`、浏览器测试台与 `manual` 按住说话模式，TTS 异常时静默恢复监听。新增 4 条回归用例，全套 Python 521/521、浏览器 16/16、启动器 8/8 通过；本机实网回环验证首播成功、二次缓存命中首包 7.2 ms。
+
+## 实机联调问题根因与改进汇总（2026-12-28–2026-12-29）
+
+### 已落地的服务端改进（分支 `codex/voice-reliability`）
+
+1. **Edge TTS 瞬态断连恢复与分句过滤**（`5443450`）：新增 `tts.max_retries`（默认 3），仅在首字节前重试 `NoAudioReceived` / 断连且不吞打断取消；`SentenceBuffer` 跳过纯标点片段。
+2. **口语视觉与拍照提示词修复**（`3285031`）：补齐单字「看」观察触发，并在视觉提供方将裸拍照口令（如「拍照。」）改写为画面描述请求，消除视觉模型拒答。
+3. **两路保序并行预合成与温和预热节拍**（`6e5a6e0`、`88c00d2`、`520ca94`）：`_response_audio` 改为最多 2 句并行合成、严格按序输出并保持队列背压；`_AudioPacer` 采用前 12 帧 × 20 ms 温和预热（480 ms 抗超时缓冲）+ 60 ms 单调时钟截止时间节拍，断流按缺口平缓补缓冲。
+4. **服务端 `realtime` 播放态 VAD 插话**（`88c00d2`）：兼容未含本地 VAD 抢断的旧固件，在 `realtime` 播放期检测连续 3 帧（180 ms）人声后立即 `abort()` 并保留起始 3 帧语音进入下一轮；`auto`/`manual` 播放期保持忽略上行音频防止回声误触。
+5. **关闭 WebSocket 无效压缩并收敛音质基线**（`1d5f356`、`520ca94`）：`websockets.serve` 显式传 `compression=None` 避免对已压缩 Opus 协商 `permessage-deflate`；实测确认 `VOIP 16 kbps`（VBR 11.6–13.4 kbps）会导致女声发虚重影、而 `6 × 40 ms`（120 ms 缓冲）扛不住 300+ ms TCP RTO，已恢复原版默认 `APPLICATION_AUDIO` 与 480 ms 缓冲。
+6. **设备连入语音提示**（`27aef6f`）：新增 `tts.connect_greeting`（如「已连接」）及进程内 PCM 缓存，不污染记忆、不干扰探针与浏览器测试台。
+
+### 实机串口与抓包定位的硬件/固件侧根因与后续待办
+
+1. **蓝牙 `NimBLE` / `BleTouchService` 抢占 2.4 GHz 单天线（Wi-Fi 丢包决定性主因）**：
+   - 现场串口抓包发现，实机当前运行一版未入库的外置蓝牙固件，持续以 100 ms 间隔发送 `NimBLE GATT notify` 并以 30 ms 间隔分片传输 ~4.3 KB 摄像头 JPEG 视频流。
+   - ESP32-S3 的 Wi-Fi 与 BLE 共用同一套 2.4 GHz 射频（分时共存），蓝牙高频发包直接造成 Wi-Fi 下行 11%–38% TCP 重传、有效吞吐跌至 ~15 kbps（低于 ~20 kbps 音频码率），服务端任何发包节拍微调都无法根除。
+   - **处理建议**：优先断开外部蓝牙客户端验证 Wi-Fi 重传是否回落；若要刷入本仓库纯净固件，**刷机前必须先整盘备份当前蓝牙应用分区**（本仓库不含 `BleTouchService` 源码），且不擦除 NVS。
+2. **固件 Wi-Fi / lwIP 接收缓冲裁剪过小**：
+   - `firmware/lichuang-s3/source/xiaozhi-esp32/sdkconfig.defaults.esp32s3` 沿用了低内存芯片的小缓冲配置（`STATIC_RX=3`、`DYNAMIC_RX=6`、`RX_BA_WIN=3`、`LWIP_TCPIP_RECVMBOX_SIZE=16`，且关闭 `WIFI_IRAM_OPT` / `WIFI_RX_IRAM_OPT`、未开启 `LWIP_TCP_SACK_OUT`，TCP 接收窗仅 5760 B）。
+   - **处理建议**：在立创板专属 `main/boards/lckfb/szpi-esp32s3/config.json` 的 `sdkconfig_append` 中调大为 `STATIC_RX=10`、`DYNAMIC_RX=24`、`RX_BA_WIN=6`、`LWIP_TCPIP_RECVMBOX_SIZE=32`、`LWIP_TCP_WND_DEFAULT=16384`、`LWIP_TCP_RECVMBOX_SIZE=16`、`LWIP_TCP_SACK_OUT=y`，并在串口复核 `Before AFE create` 内部 SRAM 余量。
+3. **板端全双工任务调度与旧固件停音尾音**：
+   - `audio_service.cc` 中 `realtime` 全双工播放时，优先级 8 的 `audio_input` 绑在 Core 0（与 Wi-Fi/lwIP 争核），编解码共用优先级 2 的 `opus_codec`，且 `MAX_PLAYBACK_TASKS_IN_QUEUE` 仅 2 帧（120 ms）；双击 `BOOT` 切 `auto` 半双工后，实测重传率由 37.7% 降至 11.5%、有效吞吐升至 22.7 kbps。
+   - **处理建议**：重刷仓库最新固件以同步获取 `12cbdd1` / `9c86e97` 本地 `ResetDecoder()`（<100 ms 秒停插话）与 DualEye 联动，并核查 `78/esp-ml307` 的 `tcp_receive` 任务优先级及本地预缓冲队列深度。
+4. **电池拔线重启与云端 TTS 尾延迟**：
+   - 预刷蓝牙固件在 Wi-Fi + BLE 传图 + 摄像头三线并发下峰值电流过高易触发欠压复位；刷入带 `CONFIG_ESP_BROWNOUT_DET=n` 与错峰上电的固件并配合 5 V 大电容滤波可改善。
+   - 微软 Edge TTS 偶发 1–2 次重试或 3–4 秒句间延迟，虽已自动恢复，但追求极低且稳定首声时建议后续评估本机离线 TTS（`tts.provider: command`）。
+
+### 实机主链路验收状态（精简清单）
+
+- **已实机通过**：局域网 WebSocket v1 建连与 10 项设备 MCP 注册、多轮问答与跨轮上下文、否定拍照 + 只读状态查询、板载拍照 + 视觉模型识物、底盘运动与无方向安全保护、`realtime` 播放中语音插话、插拔重连恢复、服务端 521/16/8 全套回归与连入「已连接」回环验证。
+- **待后续处理**：断开蓝牙传图或备份后重刷优化固件复测 2.4 GHz 丢包率、正式发布 `bearer` 鉴权切换窗口与长期稳定性签收。
