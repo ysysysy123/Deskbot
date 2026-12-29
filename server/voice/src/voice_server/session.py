@@ -139,6 +139,8 @@ class VoiceSession:
         audio_packet_interval_s: float = 0.0,
         device_mcp: Any | None = None,
         barge_in_frames: int = 3,
+        connect_greeting: str = "",
+        greeting_audio_cache: dict[str, tuple[bytes, ...]] | None = None,
     ) -> None:
         self.device_id = device_id
         self.session_id = session_id
@@ -182,6 +184,9 @@ class VoiceSession:
         self._barge_in_bytes = 0
         self._barge_in_seconds = 0.0
         self._barge_in_frames = 0
+        self._connect_greeting = connect_greeting.strip()
+        self._connect_greeting_sent = False
+        self._greeting_audio_cache = greeting_audio_cache
         self._pipeline_task: asyncio.Task[None] | None = None
         self._tts_started = False
         self._turn_generation = 0
@@ -222,6 +227,15 @@ class VoiceSession:
                 await self.abort()
                 if not self._closed:
                     await self._prepare_turn(message.mode)
+                    if (
+                        self._connect_greeting
+                        and not self._connect_greeting_sent
+                        and not self._local_test_turn_events
+                        and not self._closed
+                        and self.state is SessionState.LISTENING
+                    ):
+                        self._connect_greeting_sent = True
+                        self._start_announcement(self._connect_greeting)
         elif message.state == "stop" and self.state is SessionState.LISTENING:
             self._start_pipeline()
 
@@ -229,6 +243,7 @@ class VoiceSession:
         """Use the same dialogue/audio pipeline for wake-word or text input."""
         if self._closed or not text.strip():
             return
+        self._connect_greeting_sent = True
         self._memory.activity(self.device_id)
         await self.abort()
         if self._closed:
@@ -864,6 +879,73 @@ class VoiceSession:
     def _start_pipeline(self) -> None:
         self._state_machine.transition(SessionState.RECOGNIZING)
         self._pipeline_task = asyncio.create_task(self._run_pipeline(bytes(self._pcm), self._turn_generation))
+
+    def _start_announcement(self, text: str) -> None:
+        self._state_machine.transition(SessionState.RECOGNIZING)
+        self._state_machine.transition(SessionState.THINKING)
+        self._pipeline_task = asyncio.create_task(self._run_announcement(text, self._turn_generation))
+
+    async def _announcement_audio(self, text: str, generation: int):
+        cached = self._greeting_audio_cache.get(text) if self._greeting_audio_cache is not None else None
+        if cached is not None:
+            for chunk in cached:
+                yield chunk
+            return
+        collected: list[bytes] = []
+        async with aclosing(self._tts.synthesize(text).__aiter__()) as stream:
+            while self._is_current(generation):
+                try:
+                    pcm = await wait_for(anext(stream), self._tts_timeout_s)
+                except StopAsyncIteration:
+                    break
+                if pcm:
+                    collected.append(pcm)
+                    yield pcm
+        if collected and self._is_current(generation) and self._greeting_audio_cache is not None:
+            self._greeting_audio_cache[text] = tuple(collected)
+
+    async def _run_announcement(self, text: str, generation: int) -> None:
+        tts_started = False
+        turn_mode = self._listen_mode
+        try:
+            pacer = _AudioPacer(self._audio_packet_interval_s)
+            async with aclosing(self._announcement_audio(text, generation)) as audio:
+                tts_started = await self._speak_sentence(
+                    text,
+                    False,
+                    generation,
+                    display=True,
+                    audio=audio,
+                    pacer=pacer,
+                )
+            if tts_started and self._is_current(generation):
+                if await self._send_json(generation, make_tts(self.session_id, "stop")):
+                    self._tts_started = False
+                    tts_started = False
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            _LOGGER.warning(
+                "Connect greeting failed: session=%s turn=%s error=%s",
+                self.session_id,
+                generation,
+                type(error).__name__,
+            )
+        finally:
+            if self._tts_started and self._is_current(generation):
+                try:
+                    await self._send_json(generation, make_tts(self.session_id, "stop"))
+                except Exception:
+                    pass
+                else:
+                    self._tts_started = False
+            self._ending_speech = False
+            if self._is_current(generation):
+                self._state_machine.abort()
+                self._clear_recording()
+                if turn_mode in {"auto", "realtime"} and not self._closed:
+                    self._listen_mode = turn_mode
+                    self._state_machine.transition(SessionState.LISTENING)
 
     def _open_turn(self, mode: str) -> None:
         assert not self._tts_started

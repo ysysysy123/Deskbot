@@ -203,3 +203,13 @@ def test_tts_max_retries_cannot_be_negative(tmp_path):
     path.write_text("tts:\n  max_retries: -1\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="tts.max_retries"):
         load_config(path, {})
+
+
+def test_tts_connect_greeting_loads_from_yaml_and_env(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("tts:\n  connect_greeting: 已连接\n", encoding="utf-8")
+    assert load_config(path, {}).tts.connect_greeting == "已连接"
+    assert load_config(path, {"VOICE_TTS_CONNECT_GREETING": "连接成功"}).tts.connect_greeting == "连接成功"
+    empty = tmp_path / "empty.yaml"
+    empty.write_text("{}\n", encoding="utf-8")
+    assert load_config(empty, {}).tts.connect_greeting == ""

@@ -96,6 +96,7 @@ class TtsConfig:
     timeout_s: float = 30.0
     max_retries: int = 3
     error_text: str = "抱歉，服务暂时不可用。"
+    connect_greeting: str = ""
 
 
 @dataclass(frozen=True)

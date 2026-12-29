@@ -66,6 +66,8 @@ tts:
   timeout_s: 30
   max_retries: 3
   error_text: 抱歉，服务暂时不可用。
+  # Optional short device announcement after connecting (e.g. 已连接).
+  connect_greeting: ""
 
 dialogue:
   system_prompt: >-

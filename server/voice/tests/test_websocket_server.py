@@ -609,3 +609,50 @@ def test_vision_uses_public_tls_origin_instead_of_internal_ota_port(authority):
                      vision=replace(base.vision, enabled=True))
     server = _server(config=config)
     assert server._device_vision_capability(None) == {"url": f"https://{authority}/mcp/vision/explain"}
+
+
+async def test_connect_greeting_runs_on_device_listen_start_and_not_on_probe():
+    from tests.fakes import FakeCodec, FakeMemory, FakeTTS, FakeVAD
+    from voice_server.session import VoiceSession
+
+    base = AppConfig()
+    config = replace(base, tts=replace(base.tts, connect_greeting="已连接"))
+    tts = FakeTTS({"已连接": [b"pcm-conn"]})
+    server = _server(config=config)
+    server._session_factory = VoiceSession
+    server._tts = tts
+    server._memory = FakeMemory()
+    server._codec_factory = lambda: FakeCodec(decoded=b"p" * 1920, encoded={b"pcm-conn": [b"opus-conn"]})
+    server._vad_factory = lambda: FakeVAD(False)
+    listener, url = await _listen(server)
+    async with listener:
+        # Health probe (hello + ping) must never trigger connect_greeting or TTS.
+        async with websockets.connect(url, additional_headers={"Device-Id": "probe"}) as probe:
+            await probe.send(HELLO)
+            assert json.loads(await asyncio.wait_for(probe.recv(), 2))["type"] == "hello"
+            await probe.send('{"type":"ping"}')
+            assert json.loads(await asyncio.wait_for(probe.recv(), 2))["type"] == "pong"
+        assert tts.texts == []
+
+        # Real device sends listen.start(realtime) -> receives "已连接" audio; reconnect uses cache.
+        for expected_tts_calls in (1, 1):
+            async with websockets.connect(url, additional_headers={"Device-Id": "board-1"}) as device:
+                await device.send(HELLO)
+                assert json.loads(await asyncio.wait_for(device.recv(), 2))["type"] == "hello"
+                await device.send('{"type":"listen","state":"start","mode":"realtime"}')
+                received_text = None
+                received_audio = False
+                while True:
+                    frame = await asyncio.wait_for(device.recv(), 2)
+                    if isinstance(frame, bytes):
+                        assert frame == b"opus-conn"
+                        received_audio = True
+                        continue
+                    payload = json.loads(frame)
+                    if payload.get("type") == "tts" and payload.get("state") == "sentence_start":
+                        received_text = payload.get("text")
+                    if payload.get("type") == "tts" and payload.get("state") == "stop":
+                        break
+                assert received_text == "已连接"
+                assert received_audio is True
+                assert len(tts.texts) == expected_tts_calls

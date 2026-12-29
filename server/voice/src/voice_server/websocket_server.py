@@ -90,6 +90,7 @@ class VoiceWebSocketServer:
         self._session_mcp: dict[int, DeviceMcpBridge] = {}
         self._session_client_types: dict[int, str] = {}
         self._session_transports: dict[int, WebSocketTransport] = {}
+        self._greeting_audio_cache: dict[str, tuple[bytes, ...]] = {}
         self._session_lock = asyncio.Lock()
 
     @property
@@ -246,6 +247,8 @@ class VoiceWebSocketServer:
                 audio_packet_interval_s=(
                     0.0 if local_test_turn_events else self.config.audio.frame_duration_ms / 1000.0
                 ),
+                connect_greeting=self.config.tts.connect_greeting,
+                greeting_audio_cache=self._greeting_audio_cache,
             )
             session_key = id(session)
             async with self._session_lock:
